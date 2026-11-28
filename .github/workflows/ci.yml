@@ -2,9 +2,9 @@ name: CI
 
 on:
   pull_request:
-    branches: [v2, main]
+    branches: [main]
   push:
-    branches: [main, v2]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -59,19 +59,53 @@ jobs:
         working-directory: browser-control
         run: bun test
 
-  # Real Chrome for Testing + the unpacked extension against the local fixture page.
-  # BC_E2E_REQUIRED=1 makes a missing browser or a skipped check fail the job instead of passing.
-  e2e:
+  # Skips the e2e shards for docs-only changes and for a push to main whose tree already passed CI
+  # on its pull request (.github/scripts/e2e-gate.ts). Any doubt runs them.
+  gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      # Keeps the read-only token so the gate can fetch the one commit it compares against.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Decide
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun .github/scripts/e2e-gate.ts
+
+  # Real Chrome for Testing + the unpacked extension against the local fixture page, one runner per
+  # shard in tests/e2e/shards.ts. BC_E2E_REQUIRED=1 makes a missing browser or a skipped check fail
+  # the job instead of passing.
+  e2e-shard:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [functional, fill-a, fill-b, fill-c, type-long, pacing]
     steps:
       - name: Check out browser-control
         uses: actions/checkout@v4
         with:
           path: browser-control
           persist-credentials: false
-          # Full history: the stale-extension check archives the pre-PR #10 build.
-          fetch-depth: 0
+          # Full history only where the stale-extension check archives the pre-PR #10 build.
+          fetch-depth: ${{ matrix.shard == 'functional' && 0 || 1 }}
 
       # @agent-software/core resolves as file:../agent-software/core, a private sibling repo.
       - name: Check agent-software token
@@ -154,4 +188,23 @@ jobs:
 
       - name: E2E
         working-directory: browser-control
+        env:
+          BC_E2E_SHARD: ${{ matrix.shard }}
         run: bun run test:e2e
+
+  # The required `e2e` check: every shard passed, or the gate skipped them all on purpose.
+  e2e:
+    needs: [gate, e2e-shard]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check shards
+        env:
+          GATE: ${{ needs.gate.result }}
+          RUN: ${{ needs.gate.outputs.run }}
+          SHARDS: ${{ needs.e2e-shard.result }}
+        run: |
+          echo "gate=$GATE run=$RUN shards=$SHARDS"
+          if [ "$GATE" != "success" ]; then exit 1; fi
+          if [ "$RUN" = "true" ]; then [ "$SHARDS" = "success" ]; else [ "$SHARDS" = "skipped" ]; fi

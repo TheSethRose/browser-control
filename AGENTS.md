@@ -51,7 +51,7 @@ typecheck, and tests on every PR into `main` and on every push to `main`.
 - `tests/e2e/` runs Chrome for Testing with the unpacked `extension/` loaded
   (`--load-extension` plus `--disable-extensions-except`) against a local fixture page. Install
   it with `bunx @puppeteer/browsers install chrome@stable`. Run it with `bun run test:e2e`.
-  `bun test` skips it; CI runs it as its own job.
+  `bun test` skips it; CI runs it as parallel shard jobs (`tests/e2e/shards.ts`).
 
 ### File ownership for parallel slices
 
@@ -121,7 +121,7 @@ profile.
   standalone adapters, page helpers, helper steps, challenges, and the extension backend (with a
   mock extension client).
 - `tests/e2e/` — real Chrome for Testing runs against a local fixture page
-  (`bun run test:e2e`; skipped in CI).
+  (`bun run test:e2e`; CI runs it in shards).
 - `src/page-helpers.ts` + `src/page-helpers.js.txt` — the in-page helper script (`__bc`),
   written as plain JavaScript in the `.js.txt` file and imported as text. `src/page-runner.ts`
   injects it lazily once per document. `PAGE_HELPERS_VERSION` is parsed directly from
