@@ -1063,6 +1063,9 @@ function makeBackgroundChrome(opts: {
 
   const cdpCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
   const executeScriptCalls: unknown[] = [];
+  const actionCalls: Array<{ api: string; d: unknown }> = [];
+  const actionClickListeners: Array<(tab: { id: number }) => void> = [];
+  let optionsOpened = 0;
 
   fake.debuggerHandlers.sendCommand = async (target, method, params) => {
     cdpCalls.push({ method, params: (params ?? {}) as Record<string, unknown> });
@@ -1074,7 +1077,14 @@ function makeBackgroundChrome(opts: {
 
   const fullChrome = {
     ...fake.chrome,
-    action: { setIcon: async () => {}, setTitle: async () => {} },
+    action: {
+      setIcon: async () => {},
+      setTitle: async (d: unknown) => void actionCalls.push({ api: "setTitle", d }),
+      setPopup: async (d: unknown) => void actionCalls.push({ api: "setPopup", d }),
+      setBadgeText: async (d: unknown) => void actionCalls.push({ api: "setBadgeText", d }),
+      setBadgeBackgroundColor: async () => {},
+      onClicked: { addListener: (fn: (tab: { id: number }) => void) => actionClickListeners.push(fn) },
+    },
     alarms: { create: () => {}, onAlarm: noopListener },
     notifications: { create: async () => {}, clear: async () => {}, onClicked: noopListener, onButtonClicked: noopListener },
     scripting: {
@@ -1091,6 +1101,7 @@ function makeBackgroundChrome(opts: {
       onMessage: { addListener: (fn: (typeof messageListeners)[number]) => messageListeners.push(fn) },
       onStartup: noopListener,
       onInstalled: noopListener,
+      openOptionsPage: async () => void optionsOpened++,
     },
     debugger: {
       ...fake.chrome.debugger,
@@ -1139,6 +1150,9 @@ function makeBackgroundChrome(opts: {
     emitTabReplaced,
     emitUpdated,
     commitListeners,
+    actionCalls,
+    clickAction: (tabId: number) => actionClickListeners.forEach((fn) => fn({ id: tabId })),
+    optionsOpened: () => optionsOpened,
   };
 }
 
@@ -1683,7 +1697,7 @@ describe("background.js resolveBcNode & runBcSilent review fixes (S1, S3, S6, S7
       }, "https://app.test/next"),
     });
     await withBackgroundModule("n5-unshared-rerun", env.fullChrome, async (bg) => {
-      await expect(bg.runBcSilent(7, [{ kind: "href" }], { timeoutMs: 5_000 })).rejects.toThrow(/Share this tab/);
+      await expect(bg.runBcSilent(7, [{ kind: "href" }], { timeoutMs: 5_000 })).rejects.toThrow(/icon on that tab to share it/);
       expect(mainRuns(env).length).toBe(1);
     });
   });
@@ -1846,10 +1860,10 @@ describe("background.js resolveBcNode & runBcSilent review fixes (S1, S3, S6, S7
     });
   });
 
-  test("F1: non-shared tab refusal uses exact Share this tab wording across background.js and debugger-hub.js", async () => {
+  test("F1: non-shared tab refusal uses exact share wording across background.js and debugger-hub.js", async () => {
     const env = makeBackgroundChrome({});
     const expected =
-      "REFUSED: tab 7 isn't shared with Browser Control. Click the Browser Control icon on that tab, then Share this tab.";
+      "REFUSED: tab 7 isn't shared with Browser Control. Click the Browser Control icon on that tab to share it.";
     await withBackgroundModule("f1-share-wording", env.fullChrome, async (bg) => {
       await env.sendRuntimeMessage({ type: "setMode", mode: "lent" });
       await expect(bg.runBcSilent(7, [{ kind: "href" }])).rejects.toThrow(expected);
@@ -1860,6 +1874,28 @@ describe("background.js resolveBcNode & runBcSilent review fixes (S1, S3, S6, S7
     const fake = makeFakeChrome();
     const hub = createDebuggerHub({ chrome: fake.chrome, isTabAllowed: () => false });
     await expect(hub.ensureAttached(7)).rejects.toThrow(expected);
+  });
+
+  test("toolbar click opens settings in All tabs and toggles sharing with an ON badge in Only tabs I share", async () => {
+    const env = makeBackgroundChrome({});
+    await withBackgroundModule("toolbar-click", env.fullChrome, async () => {
+      const status = (await env.sendRuntimeMessage({ type: "status" })) as { notice: { text: string } };
+      expect(status.notice.text).toBe("Not paired");
+      expect(env.actionCalls.filter((c) => c.api === "setPopup").at(-1)?.d).toEqual({ popup: "popup.html" });
+
+      env.clickAction(7);
+      await Bun.sleep(20);
+      expect(env.optionsOpened()).toBe(1);
+
+      await env.sendRuntimeMessage({ type: "setMode", mode: "lent" });
+      env.clickAction(7);
+      await Bun.sleep(20);
+      expect(env.actionCalls.filter((c) => c.api === "setBadgeText").at(-1)?.d).toEqual({ tabId: 7, text: "ON" });
+      env.clickAction(7);
+      await Bun.sleep(20);
+      expect(env.actionCalls.filter((c) => c.api === "setBadgeText").at(-1)?.d).toEqual({ tabId: 7, text: "" });
+      expect(env.optionsOpened()).toBe(1);
+    });
   });
 
   test("F3: closeTab closes agent tabs and refuses user tabs (All tabs, shared, and non-shared)", async () => {

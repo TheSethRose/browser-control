@@ -3,9 +3,13 @@ import type { InvokeResult } from "@agent-software/core";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
 import { ATTACHED_STORAGE_KEY, createDebuggerHub, createSerialQueue, isForeignFrameError } from "../extension/lib/debugger-hub.js";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
-import { closeTabSafely, createTabCleanup, protectAgentTab, sweepIdleAgentTabs, unmuteIfOurs } from "../extension/lib/tab-cleanup.js";
+import { closeTabSafely, createTabCleanup, protectAgentTab, selectAgentTabsToClose, sweepIdleAgentTabs, unmuteIfOurs } from "../extension/lib/tab-cleanup.js";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
-import { AGENT_GROUPS_STORAGE_KEY, createWindowGroups, findTargetWindow, normalizeNavigateUrl, openAgentTab, waitForBlankTabReady } from "../extension/lib/window-groups.js";
+import { AGENT_GROUPS_STORAGE_KEY, agentGroupTitleRe, createWindowGroups, findTargetWindow, normalizeNavigateUrl, openAgentTab, waitForBlankTabReady } from "../extension/lib/window-groups.js";
+// @ts-expect-error Plain ES module in extension/lib without .d.ts
+import { DEFAULT_SETTINGS, normalizeSettings, stripGroupCount } from "../extension/lib/settings.js";
+// @ts-expect-error Plain ES module in extension/lib without .d.ts
+import { closeFault, statusNotice } from "../extension/lib/status-notice.js";
 import { createPageHelperHandler } from "../src/page-runner";
 
 type FakeTab = {
@@ -1427,5 +1431,159 @@ describe("background handoff lifecycle", () => {
         (globalThis as Record<string, unknown>)["chrome"] = prevChrome;
       }
     }
+  });
+});
+
+describe("status notice", () => {
+  test("idle shows nothing; faults get short notices without ports or versions", () => {
+    expect(statusNotice({ connected: false, hasToken: true, fault: "" })).toEqual({ kind: "none" });
+    expect(statusNotice({ connected: true, hasToken: true })).toEqual({ kind: "connected", text: "Connected" });
+    expect(statusNotice({ hasToken: false })).toEqual({ kind: "fault", text: "Not paired", action: "pair" });
+    expect(statusNotice({ hasToken: true, fault: "auth" })).toEqual({ kind: "fault", text: "Pairing rejected", action: "pair" });
+    expect(statusNotice({ hasToken: true, fault: "version" })).toEqual({ kind: "fault", text: "Reload needed", action: "reload" });
+    expect(statusNotice({ connected: true, hasToken: true, fault: "version" }).kind).toBe("connected");
+  });
+
+  test("relay close codes map to faults", () => {
+    expect(closeFault(4003, "version mismatch: expected protocol=2 helpers=14 (got protocol=2 helpers=13)")).toBe("version");
+    expect(closeFault(4006, "auth refused")).toBe("auth");
+    expect(closeFault(4006, "invalid relay proof")).toBe("auth");
+    expect(closeFault(4006, "welcome before auth")).toBe("");
+    expect(closeFault(1001, "relay shutting down")).toBe("");
+    expect(closeFault(4001, "replaced by newer connection")).toBe("");
+  });
+});
+
+describe("settings normalisation", () => {
+  test("old stored settings load with group defaults", () => {
+    const s = normalizeSettings({ tabGroupMode: "none", autoCollapse: false, idleCleanupMinutes: 0, muteAgentTabs: true });
+    expect(s).toEqual({ tabGroupMode: "none", groupName: "Agents", groupColor: "blue", autoCollapse: false, idleCleanupMinutes: 0, muteAgentTabs: true });
+    expect(normalizeSettings({})).toEqual(DEFAULT_SETTINGS);
+  });
+
+  test("group name and colour are validated", () => {
+    expect(normalizeSettings({ groupName: "  Research · 3 " }).groupName).toBe("Research");
+    expect(normalizeSettings({ groupName: "   " }).groupName).toBe("Agents");
+    expect(normalizeSettings({ groupName: 42 }).groupName).toBe("42");
+    expect(normalizeSettings({ groupName: "x".repeat(60) }).groupName).toHaveLength(40);
+    expect(normalizeSettings({ groupColor: "purple" }).groupColor).toBe("purple");
+    expect(normalizeSettings({ groupColor: "#ff0000" }).groupColor).toBe("blue");
+    expect(stripGroupCount("Bots · 12")).toBe("Bots");
+    expect(stripGroupCount("Bots")).toBe("Bots");
+  });
+});
+
+describe("agent group name and colour", () => {
+  const oneWindow = (groups: FakeGroup[] = [], groupId = -1) =>
+    makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [
+        { id: 1, windowId: 1, url: "https://user.test", active: true, index: 0, groupId: -1 },
+        { id: 2, windowId: 1, url: "https://agent1.test", active: false, index: 1, groupId },
+        { id: 3, windowId: 1, url: "https://agent2.test", active: false, index: 2, groupId: -1 },
+      ],
+      groups,
+    });
+
+  test("title and colour come from settings", async () => {
+    const fake = oneWindow();
+    const wg = createWindowGroups({
+      chrome: fake.chrome,
+      getSettings: () => normalizeSettings({ groupName: "Bots", groupColor: "green" }),
+      isAgentTab: () => true,
+    });
+    const groupId = await wg.addTabToAgentGroup(2);
+    expect(fake.groupMap.get(groupId!)).toMatchObject({ title: "Bots · 1", color: "green" });
+  });
+
+  test("re-adoption matches the configured name, escaped", async () => {
+    expect(agentGroupTitleRe("A.B (x)").test("A.B (x) · 3")).toBe(true);
+    expect(agentGroupTitleRe("A.B (x)").test("AxB (x) · 3")).toBe(false);
+    const fake = oneWindow(
+      [
+        { id: 98, windowId: 1, title: "Agents · 1", color: "blue" },
+        { id: 99, windowId: 1, title: "A.B (x) · 1", color: "red" },
+      ],
+      99,
+    );
+    const wg = createWindowGroups({
+      chrome: fake.chrome,
+      getSettings: () => normalizeSettings({ groupName: "A.B (x)", groupColor: "red" }),
+      isAgentTab: () => true,
+    });
+    expect(await wg.addTabToAgentGroup(3)).toBe(99);
+    expect(fake.groupMap.get(99)?.title).toBe("A.B (x) · 2");
+    expect(fake.groupMap.get(98)?.title).toBe("Agents · 1");
+  });
+
+  test("a user rename or recolour in Chrome becomes the setting; our own writes are ignored", async () => {
+    const fake = oneWindow();
+    let settings = normalizeSettings({});
+    const edits: unknown[] = [];
+    const wg = createWindowGroups({
+      chrome: fake.chrome,
+      getSettings: () => settings,
+      isAgentTab: () => true,
+      onUserEditGroup: async (patch: Record<string, unknown>) => {
+        edits.push(patch);
+        settings = normalizeSettings({ ...settings, ...patch });
+      },
+    });
+    expect(await wg.handleGroupUpdated({ id: 10, title: "", color: "cyan" })).toBeNull();
+    const groupId = await wg.addTabToAgentGroup(2);
+    expect(await wg.handleGroupUpdated({ id: groupId, title: "", color: "cyan" })).toBeNull();
+    expect(await wg.handleGroupUpdated({ ...fake.groupMap.get(groupId!), collapsed: true })).toBeNull();
+    expect(await wg.handleGroupUpdated({ id: groupId, title: "Research · 1", color: "blue" })).toEqual({ groupName: "Research" });
+    expect(await wg.handleGroupUpdated({ id: groupId, title: "Research · 1", color: "pink" })).toEqual({ groupColor: "pink" });
+    expect(await wg.handleGroupUpdated({ id: 12345, title: "Other", color: "red" })).toBeNull();
+    expect(edits).toEqual([{ groupName: "Research" }, { groupColor: "pink" }]);
+    await wg.syncGroup(groupId);
+    expect(fake.groupMap.get(groupId!)).toMatchObject({ title: "Research · 1", color: "pink" });
+
+    // A restarted worker knows the group but has written nothing to it yet.
+    const restarted = createWindowGroups({
+      chrome: fake.chrome,
+      getSettings: () => settings,
+      isAgentTab: () => true,
+      onUserEditGroup: async (patch: Record<string, unknown>) => {
+        edits.push(patch);
+      },
+    });
+    restarted.knownGroupIds.add(groupId!);
+    expect(await restarted.handleGroupUpdated({ id: groupId, title: "Research · 1", color: "pink" })).toBeNull();
+    expect(await restarted.handleGroupUpdated({ id: groupId, title: "Shopping", color: "pink" })).toEqual({ groupName: "Shopping" });
+  });
+});
+
+describe("close agent tabs", () => {
+  test("selection skips shared tabs and tabs in a handoff", () => {
+    const picked = selectAgentTabsToClose({
+      agentTabs: new Set([2, 3, 4, 5]),
+      lentTabs: new Set([1, 3]),
+      isTabInHandoff: (id: number) => id === 4,
+    });
+    expect(picked).toEqual([2, 5]);
+  });
+
+  test("closeAllAgentTabs closes only agent tabs", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [
+        { id: 1, windowId: 1, url: "https://user.test", active: true, index: 0, groupId: -1 },
+        { id: 2, windowId: 1, url: "https://agent.test", active: false, index: 1, groupId: -1 },
+        { id: 3, windowId: 1, url: "https://handoff.test", active: false, index: 2, groupId: -1 },
+        { id: 4, windowId: 1, url: "https://agent2.test", active: false, index: 3, groupId: -1 },
+      ],
+    });
+    const agentTabs = new Set([2, 3, 4]);
+    const cleanup = createTabCleanup({
+      chrome: fake.chrome,
+      agentTabs,
+      lentTabs: new Set([4]),
+      isTabInHandoff: (id: number) => id === 3,
+    });
+    expect(await cleanup.closeAllAgentTabs()).toEqual([2]);
+    expect([...fake.tabMap.keys()].sort()).toEqual([1, 3, 4]);
+    expect(agentTabs.has(2)).toBe(false);
   });
 });

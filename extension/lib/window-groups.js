@@ -1,9 +1,27 @@
-// Background non-minimized tab placement, collapsed "Agents · N" tab groups, and popup adoption.
+// Background non-minimized tab placement, collapsed "<name> · N" tab groups, and popup adoption.
+
+import { DEFAULT_SETTINGS, GROUP_COLORS, normalizeGroupName, stripGroupCount } from "./settings.js";
 
 export const AGENT_GROUPS_STORAGE_KEY = "bc_agent_group_ids";
 const TAB_GROUP_ID_NONE = -1;
-// The title `syncGroup` writes. Used to re-adopt our group after storage/session loss.
-const AGENT_GROUP_TITLE_RE = /^Agents · \d+$/;
+
+export function groupNameOf(settings) {
+  return normalizeGroupName(settings?.groupName);
+}
+
+export function groupColorOf(settings) {
+  return GROUP_COLORS.includes(settings?.groupColor) ? settings.groupColor : DEFAULT_SETTINGS.groupColor;
+}
+
+export function agentGroupTitle(name, count) {
+  return `${name} · ${count}`;
+}
+
+/** Matches the title `syncGroup` writes for `name`; used to re-adopt our group after storage loss. */
+export function agentGroupTitleRe(name) {
+  const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^${escaped} · \\d+$`);
+}
 
 /** Strip `#...` from `about:blank#...` before navigate (avoids Chrome/Vivaldi crash). */
 export function normalizeNavigateUrl(rawUrl) {
@@ -111,7 +129,7 @@ export async function openAgentTab(options = {}, chromeApi = globalThis.chrome) 
 }
 
 /**
- * Stateful manager for agent tab groups ("Agents · N"), auto-collapse, user-claim detection,
+ * Stateful manager for agent tab groups ("<name> · N"), auto-collapse, user-claim detection,
  * and `webNavigation.onCreatedNavigationTarget` popup adoption.
  */
 export function createWindowGroups({
@@ -122,12 +140,16 @@ export function createWindowGroups({
   onUserClaimTab = () => {},
   onAdoptPopup = async () => {},
   onPopupAdoptedEvent = () => {},
+  // The user renamed or recoloured our group in Chrome: receives { groupName?, groupColor? }.
+  onUserEditGroup = async () => {},
   // Resolves once agent-tab ownership is restored after a worker start; events wait for it.
   stateReady = () => Promise.resolve(),
 } = {}) {
   const knownGroupIds = new Set();
   const groupedAgentTabs = new Set();
   const internalGroupOps = new Set();
+  // groupId -> { title, color } we last wrote, so tabGroups.onUpdated can tell our edits from the user's.
+  const lastWritten = new Map();
   const currentActiveByWindow = new Map();
   const previousActiveByWindow = new Map();
   // Per-window tails that serialize find-or-create so concurrent calls never make two groups.
@@ -233,7 +255,8 @@ export function createWindowGroups({
     // chrome.storage.session is wiped by an extension reload or browser restart, and group ids
     // change, so known ids alone lose our group. Adopt a group still wearing the title
     // `syncGroup` writes; a group the user renamed away from it stays theirs.
-    const titled = groups.filter((g) => AGENT_GROUP_TITLE_RE.test(String(g.title ?? "")));
+    const titleRe = agentGroupTitleRe(groupNameOf(getSettings()));
+    const titled = groups.filter((g) => titleRe.test(String(g.title ?? "")));
     let best = null;
     let bestCount = -1;
     for (const candidate of titled) {
@@ -272,9 +295,10 @@ export function createWindowGroups({
     const hasActive = groupTabs.some((t) => t.active);
     const hasHandoff = groupTabs.some((t) => isTabInHandoff(t.id));
     const update = {
-      title: `Agents · ${groupTabs.length}`,
-      color: "blue",
+      title: agentGroupTitle(groupNameOf(settings), groupTabs.length),
+      color: groupColorOf(settings),
     };
+    lastWritten.set(groupId, { title: update.title, color: update.color });
     if (hasHandoff) {
       update.collapsed = false;
     } else if (allowCollapse && settings.autoCollapse !== false && !hasActive) {
@@ -299,6 +323,7 @@ export function createWindowGroups({
       for (const id of [...knownGroupIds]) {
         if (!liveIds.has(id)) {
           knownGroupIds.delete(id);
+          lastWritten.delete(id);
           pruned = true;
         }
       }
@@ -458,7 +483,7 @@ export function createWindowGroups({
   /**
    * After a handoff ends (done, cleared, or timeout), reactivate the user's previously
    * active tab (and its window) only while the handoff tab's window is the focused Chrome
-   * window, and re-collapse the "Agents · N" group.
+   * window, and re-collapse the agent group.
    */
   async function restoreAfterHandoff(handoffTabId, previous = null) {
     const handoffTab = await chromeApi.tabs.get(handoffTabId).catch(() => null);
@@ -552,6 +577,30 @@ export function createWindowGroups({
     }
   }
 
+  async function handleGroupUpdated(group) {
+    await knownGroupsReady;
+    if (!group || !knownGroupIds.has(group.id)) return null;
+    // `lastWritten` is empty after a worker restart, so the settings are the fallback reference.
+    // An untitled group is one Chrome just created with its own defaults, not a user edit.
+    const ours = lastWritten.get(group.id);
+    const title = String(group.title ?? "");
+    const name = stripGroupCount(title);
+    if (!name) return null;
+    const settings = getSettings();
+    const fromUs =
+      (ours?.title === title && ours?.color === group.color) ||
+      (name === groupNameOf(settings) && group.color === groupColorOf(settings));
+    if (fromUs) return null;
+    const patch = {};
+    if (name !== groupNameOf(settings) && ours?.title !== title) patch.groupName = normalizeGroupName(name);
+    if (GROUP_COLORS.includes(group.color) && group.color !== groupColorOf(settings) && ours?.color !== group.color) {
+      patch.groupColor = group.color;
+    }
+    if (Object.keys(patch).length === 0) return null;
+    await onUserEditGroup(patch);
+    return patch;
+  }
+
   function handleTabRemoved(tabId) {
     groupedAgentTabs.delete(tabId);
     internalGroupOps.delete(tabId);
@@ -598,7 +647,7 @@ export function createWindowGroups({
     const url = String(details.url || popupTab?.url || "");
     await onAdoptPopup({ openerTabId: sourceTabId, tabId, url });
 
-    // Move the popup into the opener's group (or the shared Agents group).
+    // Move the popup into the opener's group (or the shared agent group).
     const preferredGroupId =
       typeof openerTab?.groupId === "number" && openerTab.groupId !== TAB_GROUP_ID_NONE
         ? openerTab.groupId
@@ -635,6 +684,7 @@ export function createWindowGroups({
     handleTabActivated,
     handleTabUpdated,
     handleTabRemoved,
+    handleGroupUpdated,
     handleCreatedNavigationTarget,
     knownGroupIds,
     groupedAgentTabs,
