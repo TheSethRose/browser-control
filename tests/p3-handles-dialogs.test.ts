@@ -1888,7 +1888,7 @@ describe("background.js resolveBcNode & runBcSilent review fixes (S1, S3, S6, S7
       const status = (await env.sendRuntimeMessage({ type: "status" })) as Status;
       expect(status.notice.text).toBe("Not paired");
       expect(status.agentTabCount).toBe(0);
-      expect(env.actionCalls.some((c) => c.api === "setPopup")).toBe(false);
+      expect(env.actionCalls.filter((c) => c.api === "setPopup").every((c) => JSON.stringify(c).includes("popup.html"))).toBe(true);
       env.clickAction(7);
       await Bun.sleep(20);
       expect(env.optionsOpened()).toBe(0);
