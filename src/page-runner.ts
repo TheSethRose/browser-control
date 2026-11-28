@@ -17,7 +17,7 @@ import {
   isExtensionOnlyOrder,
   runWithFallbackNotice,
 } from "./backends/router";
-import { extensionFrameTarget, extensionTabOf, getRegisteredExtensionBackend, getRegisteredExtensionBcCall, parseExtensionTargetId, sessionKeyOf, type BcCallFn } from "./backends/extension";
+import { EXTENSION_ORIGIN, extensionFrameTarget, extensionTabOf, getRegisteredExtensionBackend, getRegisteredExtensionBcCall, parseExtensionTargetId, sessionKeyOf, type BcCallFn } from "./backends/extension";
 import {
   SHORT_PAGE_CHARS,
   buildChallengeProbeExpression,
@@ -3663,6 +3663,10 @@ export function createPageHelperHandler(
 
       case "nav": {
         const url = typeof input["url"] === "string" ? input["url"] : "";
+        // The extension's pages hold the user's approvals; no backend may open one for an agent.
+        if (url.trim().toLowerCase().startsWith(`${EXTENSION_ORIGIN}/`)) {
+          return failure("EXECUTION_FAILED", "REFUSED: Browser Control's own pages are for the user only.");
+        }
         const until = input["until"] === "load" ? "load" : "domcontentloaded";
         const sessionKey = sessionKeyOf(input["sessionKey"]);
         const forceNewTab = input["newTab"] === true && rawTargetId === undefined;

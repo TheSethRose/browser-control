@@ -713,7 +713,7 @@ async function main(): Promise<number> {
         await bc(["nav", `${base}/form`, recipeTab]);
         await evalJs("document.getElementById('f-terms').parentElement.lastChild.textContent = ' Agree'; 1");
         await check("recipe-changed-not-offered", ["snap"], /^(?![\s\S]*# recipe:)/);
-        await check("recipe-mismatch", ["recipe", "run", "e2e-signup", "--param", "who=Nobody"], /RECIPE_MISMATCH: .*missing: checkbox "Accept terms"/);
+        await check("recipe-mismatch", ["recipe", "run", "e2e-signup", "--param", "who=Nobody"], /RECIPE_MISMATCH: .*missing: checkbox \\?"Accept terms/);
         await checkEval("recipe-mismatch-untouched", "document.getElementById('f-name').value === '' ? 'empty' : 'typed'", /empty/);
         if (recipeTab) await bc(["close", recipeTab]);
       },
