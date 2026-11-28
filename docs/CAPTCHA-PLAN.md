@@ -1,7 +1,7 @@
 # CAPTCHA Solving — Research, Plan, and Progress
 
-**Target:** the final browser-control update (v2.0.0 release, `v2` branch).
-**Status:** approved and Phase A implemented (agent-native: `solve_captcha` + `--verify`). Small, opt-in, zero new permissions/dependencies/network.
+**Status (2026-11-28):** Phase A merged to `main`; Phases B–E not started.
+**Scope:** approved; Phase A implemented (agent-native: `solve_captcha` + `--verify`). Small, opt-in, zero new permissions/dependencies/network.
 **Goal:** CAPTCHAs are solved by the agent itself — vision + browser-control tools — locally, with **zero paid services**, as a deterministic extension of the existing `challenges.ts` detection pipeline.
 
 ---
@@ -135,7 +135,7 @@ verify: solve_captcha --verify
 - **Phase B (local OCR tier):** `ocr --ref`, crop-aware OCR for static-text challenges, verification loop, fallback to vision. **Done when:** static-text challenges solve with zero network.
 - **Phase C (game-state reporting):** `solve_captcha` reports game/task heading; `--verify` diffs levels. **Done when:** the neal.fun game can be verified at the level boundary without a full re-read.
 - **Phase D (optional paid opt-in):** NopeCHA/2Captcha/CapSolver behind a config flag, off by default. **Done when:** one keyed provider can be selected without changing defaults.
-- **Phase E (hardening):** e2e against official pages, budget/usage reporting, docs (`PLAN.md`, `README.md`). **Done when:** e2e green + acceptance criteria below.
+- **Phase E (hardening):** e2e against official pages, budget/usage reporting, docs (`docs/PLAN.md`, `README.md`). **Done when:** e2e green + acceptance criteria below.
 
 ## 10. What the report proves (and what it doesn't)
 
