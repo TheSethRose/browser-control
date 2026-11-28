@@ -371,8 +371,8 @@ bun run typecheck
 bun run build:skill # after changing src/, cli.ts, daemon.ts or capability.json
 ```
 
-`bun run test:e2e` runs `tests/e2e/` in Chrome for Testing with the extension loaded. CI skips
-it. Every browser it starts gets `--use-mock-keychain`, `--password-store=basic` and a new
+`bun run test:e2e` runs `tests/e2e/` in Chrome for Testing with the extension loaded. CI runs
+it in parallel shards (see [tests/e2e/README.md](tests/e2e/README.md)). Every browser it starts gets `--use-mock-keychain`, `--password-store=basic` and a new
 throwaway `--user-data-dir`, so macOS shows no Keychain prompts.
 
 `@agent-software/core` comes from the `agent-software` copy next to this one. That

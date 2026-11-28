@@ -8,6 +8,7 @@ import { Glob } from "bun";
 import { E2E_PORT_END, E2E_PORT_START, patchExtensionPorts, pickRelayPort, RELAY_PORTS_ENV } from "./relay-port";
 import { runPacingCheck, type NavEntry } from "./pacing";
 import { runStaleExtensionCheck } from "./stale-extension";
+import { type Section, SHARD_ENV, selectSections } from "./shards";
 
 const REPO = resolve(import.meta.dir, "../..");
 const FIXTURES = join(import.meta.dir, "fixtures");
@@ -197,6 +198,15 @@ async function interactWithHandoff(
 
 // ---- main ----
 async function main(): Promise<number> {
+  const shard = process.env[SHARD_ENV];
+  const selected = selectSections(shard);
+  if ("error" in selected) {
+    record("e2e-shard", false, selected.error);
+    return 1;
+  }
+  const sections = selected;
+  if (shard) console.log(`SHARD ${shard}: ${sections.join(" ")}`);
+  const lastFill = sections.filter((s) => s.startsWith("natural-fill-")).at(-1);
   const chrome = findChrome();
   if (!chrome) {
     // A required run (CI gate) must never pass on a missing browser.
@@ -391,7 +401,8 @@ async function main(): Promise<number> {
       return 1;
     }
     const [devPort, wsPath] = readFileSync(portFile, "utf8").trim().split("\n");
-    cdp = await Cdp.open(`ws://127.0.0.1:${devPort}${wsPath}`);
+    const devtools = await Cdp.open(`ws://127.0.0.1:${devPort}${wsPath}`);
+    cdp = devtools;
 
     let tabs = "";
     for (let i = 0; i < 20 && !/extension:/.test(tabs); i++) {
@@ -407,153 +418,9 @@ async function main(): Promise<number> {
       relayStatus,
     );
 
-    await check("nav", ["nav", `${base}/`], /E2E Fixture/);
-    await checkEval("nav-title", "document.title", /E2E Fixture/);
-
-    // Shadow DOM.
-    await check("shadow-click", ["click", "Shadow button"], /./);
-    await checkEval("shadow-click-check", "document.getElementById('sh').shadowRoot.getElementById('sbtn').textContent", /shadow clicked/);
-    await check("shadow-type", ["type", "Shadow input", "deep"], /./);
-    await checkEval("shadow-type-check", "document.getElementById('sh').shadowRoot.getElementById('sin').value", /deep/);
-
-    // Two cross-origin iframes with the same URL, each with its own input.
-    await check("frame-a-type", ["type", "Frame A input", "alpha"], /delivered|typed/);
-    await check("frame-b-type", ["type", "Frame B input", "bravo"], /delivered|typed/);
-    await check("frame-a-value", ["value", "Frame A input"], /alpha/);
-    await check("frame-b-value", ["value", "Frame B input"], /bravo/);
-    const aOut = await bc(["value", "Frame A input"]);
-    record("frame-a-not-b", !/bravo/.test(aOut), aOut);
-
-    // File input.
-    await check("upload", ["upload", "Upload file", uploadFile], /e2e-upload\.txt/);
-    await checkEval("upload-check", "document.getElementById('log').textContent", /file e2e-upload\.txt/);
-
-    // Hash link.
-    await check("hash-click", ["click", "Jump to section"], /./);
-    await checkEval("hash-check", "location.hash", /#section/);
-
-    // confirm: accept, then dismiss.
-    await evalJs("setTimeout(()=>document.getElementById('cf').click(),50);1");
-    await waitForDialog();
-    await check("confirm-accept", ["dialog", "accept"], /^dialog accept: accepted/m);
-    await checkEval("confirm-accept-check", "document.getElementById('log').textContent", /confirm true/);
-    await evalJs("setTimeout(()=>document.getElementById('cf').click(),50);1");
-    await waitForDialog();
-    await check("confirm-dismiss", ["dialog", "dismiss"], /^dialog dismiss: dismissed/m);
-    await checkEval("confirm-dismiss-check", "document.getElementById('log').textContent", /confirm false/);
-
-    // alert: the click reports the open dialog, then dismiss it.
-    await check("alert-detect", ["click", "Alert me"], /dialog|alert|DIALOG/);
-    await check("alert-dismiss", ["dialog", "dismiss"], /^dialog dismiss: dismissed/m);
-    await checkEval("alert-check", "document.getElementById('log').textContent", /alert closed/);
-
-    // target=_blank popup opens a new tab.
-    await check("popup-click", ["click", "Open popup"], /./);
-    let tabList = "";
-    for (let i = 0; i < 10 && !/\/popup/.test(tabList); i++) {
-      tabList = await bc(["tabs"]);
-      if (!/\/popup/.test(tabList)) await sleep(500);
-    }
-    record("popup-tab", /\/popup/.test(tabList), tabList);
-    await checkEval("popup-opener-still-routed", "document.title", /E2E Fixture/);
-
-    // Simulated Cloudflare / Turnstile challenge.
-    await check("challenge", ["nav", `${base}/challenge`], /CHALLENGE:/);
-
-    // A challenge page stops `do` and `fill` before step 1. The fixture's form is real and counts its own
-    // presses and inputs, so zero clicks and zero typed values are measured, not inferred.
-    const wallState = "JSON.stringify({v:document.getElementById('wall-field').value,pressed:window.__pressed,typed:window.__typed,submitted:window.__submitted})";
-    const untouched = (s: string) => /"v":""/.test(s) && /"pressed":0/.test(s) && /"typed":0/.test(s) && /"submitted":0/.test(s);
-    await check("challenge-wall-nav", ["nav", `${base}/challenge-wall`], /CHALLENGE:|WALL:/);
-    const wallFill = await check("challenge-wall-fill-stops", ["fill", JSON.stringify({ "Wall field": "nope" })], /STOPPED: .*before step 1/);
-    const afterFill = await evalJs(wallState);
-    record("challenge-wall-fill-untouched", /1 step\(s\) not run/.test(wallFill) && untouched(afterFill), `${afterFill} ${wallFill}`);
-    const wallDo = await check(
-      "challenge-wall-do-stops",
-      ["do", JSON.stringify([{ click: "Wall button" }, { type: ["Wall field", "nope"] }])],
-      /STOPPED: .*before step 1/,
-    );
-    const afterDo = await evalJs(wallState);
-    record("challenge-wall-do-untouched", /2 step\(s\) not run/.test(wallDo) && untouched(afterDo), `${afterDo} ${wallDo}`);
-
-    // Handoff 1: times out, clears itself, tab restored.
-    await bc(["nav", `${base}/`]);
-    await check("handoff-timeout", ["handoff", "E2E handoff", "--timeout", "2"], /HANDOFF_TIMEOUT/, 60_000);
-    await checkEval("handoff-timeout-cleared", "String(!!document.querySelector('[data-bc-handoff-host]'))", /false/);
-
-    // Handoff 2: while the card is up, the user can focus and type on the page, then click Continue -> "done".
-    const pending = bc(["handoff", "E2E continue", "--timeout", "30"], 60_000);
-    await sleep(500);
-    const handoffAction = await interactWithHandoff(cdp, base, {
-      selector: "#handoff-input",
-      text: "human-ok",
-    });
-    record(
-      "handoff-type-while-up",
-      handoffAction.cardUpDuringType === true && handoffAction.typedValue === "human-ok",
-      JSON.stringify(handoffAction),
-    );
-    record("handoff-continue-click", handoffAction.clicked === "clicked", handoffAction.clicked);
-    const done = await Promise.race([pending, sleep(15_000).then(() => "TIMED OUT waiting for handoff to return")]);
-    record("handoff-done", /handoff: done/.test(done), done);
-    await checkEval("handoff-done-cleared", "String(!!document.querySelector('[data-bc-handoff-host]'))", /false/);
-    await checkEval("handoff-tab-usable", "document.title", /E2E Fixture/);
-
-    // Restricted chrome:// page refuses with EXTENSION_ONLY and never connects to CDP.
     const pageCount = async () =>
-      ((await cdp!.send("Target.getTargets")).targetInfos as Array<{ type: string }>).filter((t) => t.type === "page")
+      ((await devtools.send("Target.getTargets")).targetInfos as Array<{ type: string }>).filter((t) => t.type === "page")
         .length;
-    await check("restricted-chrome-nav", ["nav", "chrome://version"], /EXTENSION_ONLY/);
-    await check("restricted-chrome-eval", ["eval", "document.title"], /EXTENSION_ONLY/);
-    const statusAfterRestricted = await bc(["status"]);
-    record(
-      "restricted-no-cdp",
-      /"connected":\s*false/.test(statusAfterRestricted) && !/"alsoConnected"/.test(statusAfterRestricted),
-      statusAfterRestricted,
-    );
-    await check("return-after-restricted", ["nav", `${base}/`], /E2E Fixture/);
-
-    // Refused nav that creates a new tab closes that tab before returning the error.
-    await bc(["call", "clear_target"]);
-    const tabsBeforeRefusedNew = await pageCount();
-    await check("restricted-new-tab-refused", ["nav", "chrome://version"], /EXTENSION_ONLY/);
-    await sleep(300);
-    const tabsAfterRefusedNew = await pageCount();
-    record(
-      "restricted-new-tab-closed",
-      tabsAfterRefusedNew === tabsBeforeRefusedNew,
-      `before=${tabsBeforeRefusedNew} after=${tabsAfterRefusedNew}`,
-    );
-
-    // close: open a new agent tab, close it, confirm it is gone.
-    const openedOut = await check("close-open-agent-tab", ["nav", `${base}/`], /E2E Fixture/);
-    const openedId = /"targetId":"(extension:[^"]+)"/.exec(openedOut)?.[1] ?? "";
-    record("close-open-agent-tab-id", openedId !== "", openedOut);
-    const tabsBeforeClose = await pageCount();
-    await check("close-agent-tab", ["close", openedId], /closed extension:/);
-    await sleep(300);
-    const tabsAfterClose = await pageCount();
-    const tabsAfterCloseList = await bc(["tabs"]);
-    record(
-      "close-agent-tab-gone",
-      tabsAfterClose === tabsBeforeClose - 1 && openedId !== "" && !tabsAfterCloseList.includes(openedId),
-      `before=${tabsBeforeClose} after=${tabsAfterClose} id=${openedId}`,
-    );
-
-    // Session reuse: one session's tab-less navs share a tab; another session or --new-tab gets its own.
-    const tabOf = (out: string) => /"targetId":"(extension:[^"]+)"/.exec(out)?.[1] ?? "";
-    const sessA = { BROWSER_CONTROL_SESSION: "e2e-session-a" };
-    const navs = [
-      await bc(["nav", `${base}/`], 45_000, sessA),
-      await bc(["nav", `${base}/form`], 45_000, sessA),
-      await bc(["nav", `${base}/`], 45_000, { BROWSER_CONTROL_SESSION: "e2e-session-b" }),
-      await bc(["nav", `${base}/`, "--new-tab"], 45_000, sessA),
-    ];
-    const [idA1, idA2, idB1, idANew] = navs.map(tabOf);
-    record("session-tab-reused", idA1 !== "" && idA1 === idA2 && /reused this session's tab/.test(navs[1]!), `${navs[0]}\n${navs[1]}`);
-    record("session-tab-separate", idB1 !== "" && idB1 !== idA1, `${idA1} ${idB1}`);
-    record("session-new-tab", idANew !== "" && idANew !== idA1 && idANew !== idB1, `${idA1} ${idANew}`);
-    for (const id of new Set([idA1, idB1, idANew])) if (id) await bc(["close", id]);
 
     // Fresh tab, nav, then an immediate natural 10-field fill, five times; every field must read back exactly.
     const steps = JSON.stringify([
@@ -573,7 +440,7 @@ async function main(): Promise<number> {
       "['name','email','phone','company','site','date','country','notes'].map((k)=>document.getElementById('f-'+k).value)" +
       ".concat(String(document.getElementById('f-terms').checked), document.querySelector('[name=plan]:checked')?.value ?? '').join('|')";
     const fillMs: number[] = [];
-    for (let run = 1; run <= 5; run++) {
+    const fillRun = async (run: number) => {
       await bc(["call", "clear_target"]);
       const navOut = await bc(["nav", `${base}/form`]);
       const formTab = /"targetId":"(extension:[^"]+)"/.exec(navOut)?.[1] ?? "";
@@ -583,80 +450,252 @@ async function main(): Promise<number> {
       const got = await evalJs(readBack);
       record(`natural-fill-fresh-${run}`, formTab !== "" && !/FAILED|STOPPED/.test(out) && got.includes(want), `${got} :: ${out}`);
       if (formTab) await bc(["close", formTab]);
-    }
-    console.log(`TIMING natural-fill-fresh ms=${fillMs.join(",")}`);
+      if (`natural-fill-${run}` === lastFill) console.log(`TIMING natural-fill-fresh ms=${fillMs.join(",")}`);
+    };
 
-    // A 600-character natural type in one step must not hit a per-call timer, and must read back exactly.
-    const longText = Array.from({ length: 600 }, (_, i) => "abcdefghij klmnopqrst uvwxyz.,"[i % 30]).join("");
-    await bc(["call", "clear_target"]);
-    const longNav = await bc(["nav", `${base}/form`]);
-    const longTab = /"targetId":"(extension:[^"]+)"/.exec(longNav)?.[1] ?? "";
-    const typeT0 = Date.now();
-    const longOut = await bc(["do", JSON.stringify([{ type: ["Notes", longText] }])], 300_000);
-    const typeMs = Date.now() - typeT0;
-    const longGot = await evalJs(`String(document.getElementById('f-notes').value === ${JSON.stringify(longText)})`);
-    record("natural-type-600", !/FAILED|STOPPED/.test(longOut) && /true/.test(longGot), `${longGot} ${typeMs}ms :: ${longOut}`);
-    console.log(`TIMING natural-type-600 ms=${typeMs}`);
-    if (longTab) await bc(["close", longTab]);
-
-    // A browser-side tabs.update commits a new document while a helper call waits on a busy page.
-    // Chrome never answers the old document's executeScript; the call must rerun on the new page.
-    await bc(["call", "clear_target"]);
-    const busyNav = await bc(["nav", `${base}/busy`]);
-    const busyTab = /"targetId":"(extension:[^"]+)"/.exec(busyNav)?.[1] ?? "";
-    await evalJs("setTimeout(()=>{const t=performance.now()+6000;while(performance.now()<t);},300);1");
-    await sleep(450);
-    const replaceT0 = Date.now();
-    const pendingRead = bc(["text"], 60_000);
-    await sleep(1200);
-    const sw = ((await cdp.send("Target.getTargets")).targetInfos as Array<{ type: string; url: string; targetId: string }>).find(
-      (x) => x.type === "service_worker" && x.url.startsWith("chrome-extension://"),
-    );
-    let updated = "no extension service worker";
-    if (sw) {
-      const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: sw.targetId, flatten: true });
-      const res = await cdp.send(
-        "Runtime.evaluate",
-        {
-          expression: `(async()=>{const t=(await chrome.tabs.query({})).find((x)=>(x.url||"").includes("/busy"));if(!t)return "no busy tab";await chrome.tabs.update(t.id,{url:${JSON.stringify(`http://localhost:${frameServer.port}/next`)}});return "updated";})()`,
-          awaitPromise: true,
-          returnByValue: true,
-        },
-        sessionId,
-      );
-      updated = String(res?.result?.value ?? JSON.stringify(res));
-      await cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {});
-    }
-    const replacedOut = await pendingRead;
-    const replaceMs = Date.now() - replaceT0;
-    record(
-      "nav-replace-during-call",
-      updated === "updated" && /next page ready/.test(replacedOut) && replaceMs < 15_000,
-      `${updated} ${replaceMs}ms :: ${replacedOut}`,
-    );
-    if (busyTab) await bc(["close", busyTab]);
-
-    // The backends file the wrapper writes steers the shipped daemon and outranks the env var.
-    const tid = /extension:[A-Za-z0-9:@-]*[A-Za-z0-9]/.exec(await bc(["tabs"]))?.[0] ?? "";
-    record("tab-id", tid !== "", tid);
-    const backendsFile = join(daemonDir, "backends");
-    await check("disable", ["extension", "disable"], /"backends":"cdp"/);
-    record("disable-wrote-cdp", existsSync(backendsFile) && readFileSync(backendsFile, "utf8").trim() === "cdp", backendsFile);
-    await check("disabled-refuses", ["eval", "document.title", tid], /extension backend is disabled/);
-    await check("enable", ["extension", "enable"], /"orderFile":"removed"/);
-    record("enable-deleted-file", !existsSync(backendsFile), backendsFile);
-    await check("enabled-works", ["eval", "document.title", tid], /E2E Fixture/);
-    await runPacingCheck(bc, base, record, { navLog, frameUrl, skip: recordSkip });
-    // The stale-extension check archives the pre-PR #10 build; a shallow clone cannot, so say so out loud.
-    const oldCommit = "b8b976f";
-    const hasOldCommit =
-      (await spawn(["git", "-C", REPO, "rev-parse", "--verify", `${oldCommit}^{commit}`], {
-        stdout: "ignore",
-        stderr: "ignore",
-      }).exited) === 0;
-    if (hasOldCommit) await runStaleExtensionCheck(chrome, record);
-    else if (REQUIRED) record("stale-extension", false, `commit ${oldCommit} not present in this clone (fetch full history)`);
-    else recordSkip("stale-extension", `commit ${oldCommit} not present in this clone (fetch full history)`);
+    const runs: Record<Section, () => Promise<unknown>> = {
+      nav: async () => {
+        await check("nav", ["nav", `${base}/`], /E2E Fixture/);
+        await checkEval("nav-title", "document.title", /E2E Fixture/);
+      },
+      "shadow-dom": async () => {
+        await check("shadow-click", ["click", "Shadow button"], /./);
+        await checkEval("shadow-click-check", "document.getElementById('sh').shadowRoot.getElementById('sbtn').textContent", /shadow clicked/);
+        await check("shadow-type", ["type", "Shadow input", "deep"], /./);
+        await checkEval("shadow-type-check", "document.getElementById('sh').shadowRoot.getElementById('sin').value", /deep/);
+      },
+      iframes: async () => {
+        // Two cross-origin iframes with the same URL, each with its own input.
+        await check("frame-a-type", ["type", "Frame A input", "alpha"], /delivered|typed/);
+        await check("frame-b-type", ["type", "Frame B input", "bravo"], /delivered|typed/);
+        await check("frame-a-value", ["value", "Frame A input"], /alpha/);
+        await check("frame-b-value", ["value", "Frame B input"], /bravo/);
+        const aOut = await bc(["value", "Frame A input"]);
+        record("frame-a-not-b", !/bravo/.test(aOut), aOut);
+      },
+      "file-input": async () => {
+        await check("upload", ["upload", "Upload file", uploadFile], /e2e-upload\.txt/);
+        await checkEval("upload-check", "document.getElementById('log').textContent", /file e2e-upload\.txt/);
+      },
+      "hash-link": async () => {
+        await check("hash-click", ["click", "Jump to section"], /./);
+        await checkEval("hash-check", "location.hash", /#section/);
+      },
+      "confirm-dialog": async () => {
+        // confirm: accept, then dismiss.
+        await evalJs("setTimeout(()=>document.getElementById('cf').click(),50);1");
+        await waitForDialog();
+        await check("confirm-accept", ["dialog", "accept"], /^dialog accept: accepted/m);
+        await checkEval("confirm-accept-check", "document.getElementById('log').textContent", /confirm true/);
+        await evalJs("setTimeout(()=>document.getElementById('cf').click(),50);1");
+        await waitForDialog();
+        await check("confirm-dismiss", ["dialog", "dismiss"], /^dialog dismiss: dismissed/m);
+        await checkEval("confirm-dismiss-check", "document.getElementById('log').textContent", /confirm false/);
+      },
+      "alert-dialog": async () => {
+        // alert: the click reports the open dialog, then dismiss it.
+        await check("alert-detect", ["click", "Alert me"], /dialog|alert|DIALOG/);
+        await check("alert-dismiss", ["dialog", "dismiss"], /^dialog dismiss: dismissed/m);
+        await checkEval("alert-check", "document.getElementById('log').textContent", /alert closed/);
+      },
+      popup: async () => {
+        // target=_blank popup opens a new tab.
+        await check("popup-click", ["click", "Open popup"], /./);
+        let tabList = "";
+        for (let i = 0; i < 10 && !/\/popup/.test(tabList); i++) {
+          tabList = await bc(["tabs"]);
+          if (!/\/popup/.test(tabList)) await sleep(500);
+        }
+        record("popup-tab", /\/popup/.test(tabList), tabList);
+        await checkEval("popup-opener-still-routed", "document.title", /E2E Fixture/);
+      },
+      challenge: async () => {
+        // Simulated Cloudflare / Turnstile challenge.
+        await check("challenge", ["nav", `${base}/challenge`], /CHALLENGE:/);
+      },
+      "challenge-wall": async () => {
+        // A challenge page stops `do` and `fill` before step 1. The fixture's form is real and counts its own
+        // presses and inputs, so zero clicks and zero typed values are measured, not inferred.
+        const wallState = "JSON.stringify({v:document.getElementById('wall-field').value,pressed:window.__pressed,typed:window.__typed,submitted:window.__submitted})";
+        const untouched = (s: string) => /"v":""/.test(s) && /"pressed":0/.test(s) && /"typed":0/.test(s) && /"submitted":0/.test(s);
+        await check("challenge-wall-nav", ["nav", `${base}/challenge-wall`], /CHALLENGE:|WALL:/);
+        const wallFill = await check("challenge-wall-fill-stops", ["fill", JSON.stringify({ "Wall field": "nope" })], /STOPPED: .*before step 1/);
+        const afterFill = await evalJs(wallState);
+        record("challenge-wall-fill-untouched", /1 step\(s\) not run/.test(wallFill) && untouched(afterFill), `${afterFill} ${wallFill}`);
+        const wallDo = await check(
+          "challenge-wall-do-stops",
+          ["do", JSON.stringify([{ click: "Wall button" }, { type: ["Wall field", "nope"] }])],
+          /STOPPED: .*before step 1/,
+        );
+        const afterDo = await evalJs(wallState);
+        record("challenge-wall-do-untouched", /2 step\(s\) not run/.test(wallDo) && untouched(afterDo), `${afterDo} ${wallDo}`);
+      },
+      "handoff-timeout": async () => {
+        // Handoff 1: times out, clears itself, tab restored.
+        await bc(["nav", `${base}/`]);
+        await check("handoff-timeout", ["handoff", "E2E handoff", "--timeout", "2"], /HANDOFF_TIMEOUT/, 60_000);
+        await checkEval("handoff-timeout-cleared", "String(!!document.querySelector('[data-bc-handoff-host]'))", /false/);
+      },
+      "handoff-continue": async () => {
+        // Handoff 2: while the card is up, the user can focus and type on the page, then click Continue -> "done".
+        const pending = bc(["handoff", "E2E continue", "--timeout", "30"], 60_000);
+        await sleep(500);
+        const handoffAction = await interactWithHandoff(devtools, base, {
+          selector: "#handoff-input",
+          text: "human-ok",
+        });
+        record(
+          "handoff-type-while-up",
+          handoffAction.cardUpDuringType === true && handoffAction.typedValue === "human-ok",
+          JSON.stringify(handoffAction),
+        );
+        record("handoff-continue-click", handoffAction.clicked === "clicked", handoffAction.clicked);
+        const done = await Promise.race([pending, sleep(15_000).then(() => "TIMED OUT waiting for handoff to return")]);
+        record("handoff-done", /handoff: done/.test(done), done);
+        await checkEval("handoff-done-cleared", "String(!!document.querySelector('[data-bc-handoff-host]'))", /false/);
+        await checkEval("handoff-tab-usable", "document.title", /E2E Fixture/);
+      },
+      "restricted-page": async () => {
+        // Restricted chrome:// page refuses with EXTENSION_ONLY and never connects to CDP.
+        await check("restricted-chrome-nav", ["nav", "chrome://version"], /EXTENSION_ONLY/);
+        await check("restricted-chrome-eval", ["eval", "document.title"], /EXTENSION_ONLY/);
+        const statusAfterRestricted = await bc(["status"]);
+        record(
+          "restricted-no-cdp",
+          /"connected":\s*false/.test(statusAfterRestricted) && !/"alsoConnected"/.test(statusAfterRestricted),
+          statusAfterRestricted,
+        );
+        await check("return-after-restricted", ["nav", `${base}/`], /E2E Fixture/);
+      },
+      "refused-new-tab": async () => {
+        // Refused nav that creates a new tab closes that tab before returning the error.
+        await bc(["call", "clear_target"]);
+        const tabsBeforeRefusedNew = await pageCount();
+        await check("restricted-new-tab-refused", ["nav", "chrome://version"], /EXTENSION_ONLY/);
+        await sleep(300);
+        const tabsAfterRefusedNew = await pageCount();
+        record(
+          "restricted-new-tab-closed",
+          tabsAfterRefusedNew === tabsBeforeRefusedNew,
+          `before=${tabsBeforeRefusedNew} after=${tabsAfterRefusedNew}`,
+        );
+      },
+      "close-tab": async () => {
+        // close: open a new agent tab, close it, confirm it is gone.
+        const openedOut = await check("close-open-agent-tab", ["nav", `${base}/`], /E2E Fixture/);
+        const openedId = /"targetId":"(extension:[^"]+)"/.exec(openedOut)?.[1] ?? "";
+        record("close-open-agent-tab-id", openedId !== "", openedOut);
+        const tabsBeforeClose = await pageCount();
+        await check("close-agent-tab", ["close", openedId], /closed extension:/);
+        await sleep(300);
+        const tabsAfterClose = await pageCount();
+        const tabsAfterCloseList = await bc(["tabs"]);
+        record(
+          "close-agent-tab-gone",
+          tabsAfterClose === tabsBeforeClose - 1 && openedId !== "" && !tabsAfterCloseList.includes(openedId),
+          `before=${tabsBeforeClose} after=${tabsAfterClose} id=${openedId}`,
+        );
+      },
+      "session-reuse": async () => {
+        // Session reuse: one session's tab-less navs share a tab; another session or --new-tab gets its own.
+        const tabOf = (out: string) => /"targetId":"(extension:[^"]+)"/.exec(out)?.[1] ?? "";
+        const sessA = { BROWSER_CONTROL_SESSION: "e2e-session-a" };
+        const navs = [
+          await bc(["nav", `${base}/`], 45_000, sessA),
+          await bc(["nav", `${base}/form`], 45_000, sessA),
+          await bc(["nav", `${base}/`], 45_000, { BROWSER_CONTROL_SESSION: "e2e-session-b" }),
+          await bc(["nav", `${base}/`, "--new-tab"], 45_000, sessA),
+        ];
+        const [idA1, idA2, idB1, idANew] = navs.map(tabOf);
+        record("session-tab-reused", idA1 !== "" && idA1 === idA2 && /reused this session's tab/.test(navs[1]!), `${navs[0]}\n${navs[1]}`);
+        record("session-tab-separate", idB1 !== "" && idB1 !== idA1, `${idA1} ${idB1}`);
+        record("session-new-tab", idANew !== "" && idANew !== idA1 && idANew !== idB1, `${idA1} ${idANew}`);
+        for (const id of new Set([idA1, idB1, idANew])) if (id) await bc(["close", id]);
+      },
+      "natural-fill-1": () => fillRun(1),
+      "natural-fill-2": () => fillRun(2),
+      "natural-fill-3": () => fillRun(3),
+      "natural-fill-4": () => fillRun(4),
+      "natural-fill-5": () => fillRun(5),
+      "natural-type-600": async () => {
+        // A 600-character natural type in one step must not hit a per-call timer, and must read back exactly.
+        const longText = Array.from({ length: 600 }, (_, i) => "abcdefghij klmnopqrst uvwxyz.,"[i % 30]).join("");
+        await bc(["call", "clear_target"]);
+        const longNav = await bc(["nav", `${base}/form`]);
+        const longTab = /"targetId":"(extension:[^"]+)"/.exec(longNav)?.[1] ?? "";
+        const typeT0 = Date.now();
+        const longOut = await bc(["do", JSON.stringify([{ type: ["Notes", longText] }])], 300_000);
+        const typeMs = Date.now() - typeT0;
+        const longGot = await evalJs(`String(document.getElementById('f-notes').value === ${JSON.stringify(longText)})`);
+        record("natural-type-600", !/FAILED|STOPPED/.test(longOut) && /true/.test(longGot), `${longGot} ${typeMs}ms :: ${longOut}`);
+        console.log(`TIMING natural-type-600 ms=${typeMs}`);
+        if (longTab) await bc(["close", longTab]);
+      },
+      "busy-page-rerun": async () => {
+        // A browser-side tabs.update commits a new document while a helper call waits on a busy page.
+        // Chrome never answers the old document's executeScript; the call must rerun on the new page.
+        await bc(["call", "clear_target"]);
+        const busyNav = await bc(["nav", `${base}/busy`]);
+        const busyTab = /"targetId":"(extension:[^"]+)"/.exec(busyNav)?.[1] ?? "";
+        await evalJs("setTimeout(()=>{const t=performance.now()+6000;while(performance.now()<t);},300);1");
+        await sleep(450);
+        const replaceT0 = Date.now();
+        const pendingRead = bc(["text"], 60_000);
+        await sleep(1200);
+        const sw = ((await devtools.send("Target.getTargets")).targetInfos as Array<{ type: string; url: string; targetId: string }>).find(
+          (x) => x.type === "service_worker" && x.url.startsWith("chrome-extension://"),
+        );
+        let updated = "no extension service worker";
+        if (sw) {
+          const { sessionId } = await devtools.send("Target.attachToTarget", { targetId: sw.targetId, flatten: true });
+          const res = await devtools.send(
+            "Runtime.evaluate",
+            {
+              expression: `(async()=>{const t=(await chrome.tabs.query({})).find((x)=>(x.url||"").includes("/busy"));if(!t)return "no busy tab";await chrome.tabs.update(t.id,{url:${JSON.stringify(`http://localhost:${frameServer.port}/next`)}});return "updated";})()`,
+              awaitPromise: true,
+              returnByValue: true,
+            },
+            sessionId,
+          );
+          updated = String(res?.result?.value ?? JSON.stringify(res));
+          await devtools.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+        }
+        const replacedOut = await pendingRead;
+        const replaceMs = Date.now() - replaceT0;
+        record(
+          "nav-replace-during-call",
+          updated === "updated" && /next page ready/.test(replacedOut) && replaceMs < 15_000,
+          `${updated} ${replaceMs}ms :: ${replacedOut}`,
+        );
+        if (busyTab) await bc(["close", busyTab]);
+      },
+      "backends-file": async () => {
+        // The backends file the wrapper writes steers the shipped daemon and outranks the env var.
+        const tid = /extension:[A-Za-z0-9:@-]*[A-Za-z0-9]/.exec(await bc(["tabs"]))?.[0] ?? "";
+        record("tab-id", tid !== "", tid);
+        const backendsFile = join(daemonDir, "backends");
+        await check("disable", ["extension", "disable"], /"backends":"cdp"/);
+        record("disable-wrote-cdp", existsSync(backendsFile) && readFileSync(backendsFile, "utf8").trim() === "cdp", backendsFile);
+        await check("disabled-refuses", ["eval", "document.title", tid], /extension backend is disabled/);
+        await check("enable", ["extension", "enable"], /"orderFile":"removed"/);
+        record("enable-deleted-file", !existsSync(backendsFile), backendsFile);
+        await check("enabled-works", ["eval", "document.title", tid], /E2E Fixture/);
+      },
+      pacing: () => runPacingCheck(bc, base, record, { navLog, frameUrl, skip: recordSkip }),
+      "stale-extension": async () => {
+        // The stale-extension check archives the pre-PR #10 build; a shallow clone cannot, so say so out loud.
+        const oldCommit = "b8b976f";
+        const hasOldCommit =
+          (await spawn(["git", "-C", REPO, "rev-parse", "--verify", `${oldCommit}^{commit}`], {
+            stdout: "ignore",
+            stderr: "ignore",
+          }).exited) === 0;
+        if (hasOldCommit) await runStaleExtensionCheck(chrome, record);
+        else if (REQUIRED) record("stale-extension", false, `commit ${oldCommit} not present in this clone (fetch full history)`);
+        else recordSkip("stale-extension", `commit ${oldCommit} not present in this clone (fetch full history)`);
+      },
+    };
+    for (const name of sections) await runs[name]();
     return results.some((r) => !r.ok) ? 1 : 0;
   } catch (error) {
     record("runner", false, String(error instanceof Error ? error.stack : error));
