@@ -105,7 +105,8 @@ jobs:
           path: browser-control
           persist-credentials: false
           # Full history only where the stale-extension check archives the pre-PR #10 build.
-          fetch-depth: ${{ matrix.shard == 'functional' && 0 || 1 }}
+          # The string '0' is truthy; a bare 0 is not and would fall through to 1.
+          fetch-depth: ${{ matrix.shard == 'functional' && '0' || '1' }}
 
       # @agent-software/core resolves as file:../agent-software/core, a private sibling repo.
       - name: Check agent-software token

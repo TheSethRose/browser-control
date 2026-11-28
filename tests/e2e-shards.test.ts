@@ -42,7 +42,7 @@ describe("e2e shards", () => {
   test("full history is fetched for the shard that runs stale-extension", () => {
     const owner = Object.entries(SHARDS).find(([, s]) => s.includes("stale-extension"))![0];
     const checkout = shardJob.steps.find((s: any) => s.name === "Check out browser-control");
-    expect(checkout.with["fetch-depth"]).toBe(`\${{ matrix.shard == '${owner}' && 0 || 1 }}`);
+    expect(checkout.with["fetch-depth"]).toBe(`\${{ matrix.shard == '${owner}' && '0' || '1' }}`);
   });
 
   test("the final e2e job waits on the gate and every shard", () => {
