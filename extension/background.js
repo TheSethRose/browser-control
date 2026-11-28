@@ -2061,3 +2061,9 @@ chrome.runtime.onInstalled.addListener((details) => {
   })().catch(() => {});
 });
 scanAndConnect().catch(() => {});
+// An earlier build cleared the popup with setPopup; make sure the manifest default is back.
+try {
+  chrome.action.setPopup?.({ popup: "popup.html" })?.catch?.(() => {});
+} catch {
+  /* ignore */
+}
