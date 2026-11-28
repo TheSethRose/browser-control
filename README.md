@@ -157,10 +157,16 @@ these commands: `start`, `eval`, `nav`, `close`, `tabs`, `call`, `ops`, `default
 `check-update`, `stop --force` and `extension`. It also exposes page helpers through the
 daemon (`snap`, `text`, `form`, `query`, `read-urls`, `ocr`, `shot`, `click`, `hover`, `type`,
 `select`, `upload`, `drag`, `wait`, `key`, `fill`, `do`, `dialog`, `emulate`, `handoff`,
-`value`, `verdict`, `health`, `styles`, `issues`, `perf`, `notes`, `flow`, `script` and
+`value`, `verdict`, `health`, `styles`, `issues`, `perf`, `notes`, `flow`, `recipe`, `script` and
 `solve_captcha`). On
 CDP tabs they inject `src/page-helpers.js.txt` once per document. On extension tabs the
 extension runs the same helper. They add no capability operations. `SKILL.md` lists every command and flag.
+
+`recipe` saves a list of `do` steps for one page and replays it later through the same path as `do`
+(pacing, safety checks, wall detection). It runs only when the page matches exactly: same site, same
+path (number and id segments normalised), and the same full set of controls by label, role and type.
+Otherwise it refuses with `RECIPE_MISMATCH` and runs nothing. Secret values are never saved; they must be
+`{{param}}` placeholders filled at run time. Recipes live in `~/.config/browser-control/recipes/<site>/`.
 
 One long-running process answers requests over a Unix socket. Every command starts the
 daemon if it isn't running. The daemon connects on the first call that needs a browser. It

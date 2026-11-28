@@ -84,3 +84,17 @@ The manual CDP steps still work:
   - Desktop: `Emulation.setDeviceMetricsOverride { "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }`
   - Mobile: `{ "width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": true }` plus `Emulation.setTouchEmulationEnabled { "enabled": true }`.
   - Restore with `Emulation.clearDeviceMetricsOverride` when done. Re-measure coordinates after any scroll or resize.
+
+## 7. Recipes (saved routines, exact match only)
+
+A recipe is a list of `do` steps saved for one page, so the next visit needs no guessing.
+
+1. On the page, `recipe save <name> '<steps>' [--param k=v ...]`. Steps use the `do` format. Every target must name one control on the page now; a ref like `e12` is saved as its label, and iframe or `a41` refs are refused. `--param who=Ada` stores `Ada` as `{{who}}`. Names are `[a-z0-9-]{1,40}`.
+2. Later, `snap` and `form` print `# recipe: <name> (exact match) — run: recipe run <name> --param who=<who>` when the page matches.
+3. `recipe run <name> --param who=Grace` runs the steps through `do`. Every param is required. On a failed step or a `# WALL:` it stops at that step and reports it; it never retries.
+
+**Exact-match rule.** A recipe runs only when the site, the normalised path (`/orders/123` → `/orders/:n`, long ids → `:id`), and the full set of page controls (label, role, type) are the same as when it was saved. Otherwise it refuses with `RECIPE_MISMATCH`, lists what differs, and runs nothing. When only other controls changed and every touched control is still there once, `--allow-changed` runs it; never use it without the user's OK.
+
+**No-secrets rule.** A step that types or selects into a password or secure field, or whose label or value looks secret (token, password, pin, card, auth, key, ...), is refused unless the value is a `{{param}}`. Secret params keep no example. Labels like "Shipping" can trip the pattern; pass them as a param.
+
+Manage with `recipe list [--site <s>]`, `recipe show <name>`, `recipe rm <name>` (site defaults to the current tab).

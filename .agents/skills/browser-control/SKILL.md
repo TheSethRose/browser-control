@@ -79,6 +79,7 @@ Page commands take `[targetId]` last, `--match <text>`, `--quiet`, and `--no-bou
 | `script [--fast] '<js>' [--timeout <ms>] [--out <p>]` | Single-call JS loop with `page` API and persistent session `state`; `--out file.csv` exports object lists to CSV. |
 | `notes <get\|set\|append\|rm\|approve\|list> [site] [text]` | Per-site agent memory shown at top of `snap` (quarantined until 3 sessions/2 days or `approve`). |
 | `flow <record\|save\|run\|list\|show\|rm> [name] [--site <s>] [--param k=v] [--where f=v] [--fields a,b] [--limit <n>]` | Save and replay read-only first-party GET JSON endpoints via in-tab `fetch()` with shape-drift checks. |
+| `recipe save <name> '<steps>' [--param k=v]` / `recipe run <name> [--param k=v] [--allow-changed]` / `recipe <list\|show\|rm> [name] [--site <s>]` | Save `do` steps once and replay them without guessing, only on an exact page match (`RECIPE_MISMATCH` otherwise). `snap`/`form` print `# recipe:` for exact matches. Secrets only as `{{param}}`. |
 | `styles <r\|css> [--properties a,b]` / `issues [--kind <k>] [--clear]` / `perf [--reload] [--duration <ms>]` | Matched CSS rules (`--properties` limits which CSS properties print), DevTools Audits issues (cookies stripped), and FCP/LCP/CLS/TBT/long-task traces. |
 | `ocr [--find <t>]` / `shot [--ref <r>] [--marks] [--full] [--png] [--to <p>]` | macOS Vision OCR (`x,y "text"`) for `# PICTURE PAGE` / CSS-pixel JPEG (`--marks` draws badges off-DOM on macOS). |
 | `verdict` / `health` / `eval '<js>'` / `call <op> ['<json>']` / `ops` / `status` | Submit verdict / page audit JSON / run JS (`-` stdin, `await`) / raw CDP op (blocks `Browser.close` & `*.crash*`) / daemon info. |
@@ -93,7 +94,7 @@ Read only the reference the task needs:
 | Task | Reference |
 | --- | --- |
 | Account safety, approvals, save test, dispositions, handoff | `references/safety.md` |
-| Forms, select, upload, wait, drag, iframes, shadow DOM, dialogs, scroll/viewport | `references/dom-and-input.md` |
+| Forms, select, upload, wait, drag, iframes, shadow DOM, dialogs, scroll/viewport, recipes | `references/dom-and-input.md` |
 | Network capture/mocking, site JSON APIs (ServiceNow), downloads, cookies | `references/network-and-apis.md` |
 | Screenshots, PDFs, inspection/health, picture/canvas pages (`ocr`) | `references/visual-and-picture.md` |
 | Extension setup, backends (`extension`, `cdp`), browsers, tabs, raw CDP ops & MCP setup | `references/sessions-and-backends.md` |

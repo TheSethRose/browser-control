@@ -25,6 +25,7 @@ export const SECTIONS = [
   "natural-fill-5",
   "natural-type-600",
   "busy-page-rerun",
+  "recipe",
   "backends-file",
   "pacing",
   "stale-extension",
@@ -34,7 +35,7 @@ export type Section = (typeof SECTIONS)[number];
 
 // Every functional section reads or leaves state on the fixture tab the one before it used, and
 // backends-file evals the first fixture tab `tabs` lists, so they all stay in one shard. Each
-// fill run, the long type, the busy-page rerun and pacing open and close their own tab.
+// fill run, the long type, the busy-page rerun, recipe and pacing open and close their own tab.
 export const SHARDS: Record<string, readonly Section[]> = {
   functional: [
     "nav",
@@ -58,7 +59,7 @@ export const SHARDS: Record<string, readonly Section[]> = {
   ],
   "fill-a": ["natural-fill-1", "natural-fill-2"],
   "fill-b": ["natural-fill-3", "natural-fill-4"],
-  "fill-c": ["natural-fill-5", "busy-page-rerun"],
+  "fill-c": ["natural-fill-5", "busy-page-rerun", "recipe"],
   "type-long": ["natural-type-600"],
   // One shard: its timing checks are judged against a fast-step baseline from its first fill, and
   // pacing-all-trusted and the wall-clock totals sum events from every part.
