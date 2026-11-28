@@ -580,19 +580,20 @@ export function createWindowGroups({
   async function handleGroupUpdated(group) {
     await knownGroupsReady;
     if (!group || !knownGroupIds.has(group.id)) return null;
-    // Until our first write, title and colour are Chrome's defaults for a new group, not the user's.
+    // `lastWritten` is empty after a worker restart, so the settings are the fallback reference.
+    // An untitled group is one Chrome just created with its own defaults, not a user edit.
     const ours = lastWritten.get(group.id);
     const title = String(group.title ?? "");
     const name = stripGroupCount(title);
-    if (!ours || !name) return null;
+    if (!name) return null;
     const settings = getSettings();
     const fromUs =
-      (ours.title === title && ours.color === group.color) ||
+      (ours?.title === title && ours?.color === group.color) ||
       (name === groupNameOf(settings) && group.color === groupColorOf(settings));
     if (fromUs) return null;
     const patch = {};
-    if (name !== groupNameOf(settings) && ours.title !== title) patch.groupName = normalizeGroupName(name);
-    if (GROUP_COLORS.includes(group.color) && group.color !== groupColorOf(settings) && ours.color !== group.color) {
+    if (name !== groupNameOf(settings) && ours?.title !== title) patch.groupName = normalizeGroupName(name);
+    if (GROUP_COLORS.includes(group.color) && group.color !== groupColorOf(settings) && ours?.color !== group.color) {
       patch.groupColor = group.color;
     }
     if (Object.keys(patch).length === 0) return null;

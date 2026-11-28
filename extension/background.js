@@ -1957,8 +1957,17 @@ chrome.action?.onClicked?.addListener((tab) => {
   })().catch(() => {});
 });
 
+// Chrome reports a rename on every keystroke; act once the user has stopped typing.
+const groupEditTimers = new Map();
 chrome.tabGroups?.onUpdated?.addListener((group) => {
-  windowGroups.handleGroupUpdated(group).catch(() => {});
+  clearTimeout(groupEditTimers.get(group.id));
+  groupEditTimers.set(
+    group.id,
+    setTimeout(() => {
+      groupEditTimers.delete(group.id);
+      windowGroups.handleGroupUpdated(group).catch(() => {});
+    }, 800),
+  );
 });
 
 // Settings page, popup, and content-overlay messages.

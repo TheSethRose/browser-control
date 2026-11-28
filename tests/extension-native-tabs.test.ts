@@ -1539,6 +1539,19 @@ describe("agent group name and colour", () => {
     expect(edits).toEqual([{ groupName: "Research" }, { groupColor: "pink" }]);
     await wg.syncGroup(groupId);
     expect(fake.groupMap.get(groupId!)).toMatchObject({ title: "Research · 1", color: "pink" });
+
+    // A restarted worker knows the group but has written nothing to it yet.
+    const restarted = createWindowGroups({
+      chrome: fake.chrome,
+      getSettings: () => settings,
+      isAgentTab: () => true,
+      onUserEditGroup: async (patch: Record<string, unknown>) => {
+        edits.push(patch);
+      },
+    });
+    restarted.knownGroupIds.add(groupId!);
+    expect(await restarted.handleGroupUpdated({ id: groupId, title: "Research · 1", color: "pink" })).toBeNull();
+    expect(await restarted.handleGroupUpdated({ id: groupId, title: "Shopping", color: "pink" })).toEqual({ groupName: "Shopping" });
   });
 });
 
