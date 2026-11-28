@@ -9,7 +9,7 @@
 //   POST /page/<action>      JSON body        -> page helper result as text
 //        actions: snap, text, form, query, read-urls, click, hover, dialog, emulate, type,
 //                 select, upload, drag, wait, key, value, ocr, do, shot, verdict, health,
-//                 styles, issues, perf, notes, flow, recipe, script
+//                 styles, issues, perf, notes, flow, recipe, script, pace
 //   GET  /tabs               one page per line, "*" marks the active target
 //   GET  /ops                one operation per line with its input names
 //   GET  /status             daemon pid, version, build hash + get_browser_status
@@ -36,6 +36,7 @@ import { backendOrder, backendOrderSource, runWithFallbackNotice, setDaemonBacke
 import { prefixOf } from "./src/backends/types";
 import { disposeOcr } from "./src/ocr";
 import { createPageHelperHandler, formatAxTree, matchTab } from "./src/page-runner";
+import { pacingFilePath } from "./src/pacing";
 import { imageWidth } from "./src/picture";
 import { escapeControls, withRemedy, wrapUntrusted } from "./src/safety";
 import {
@@ -174,7 +175,7 @@ export async function serveDaemon(capabilityDir: string, socketPath: string): Pr
     return reconnected.ok ? invokeOnce(operation, effectiveInput) : reconnected;
   };
 
-  const handlePage = createPageHelperHandler(invoke);
+  const handlePage = createPageHelperHandler(invoke, undefined, undefined, { pacingFile: pacingFilePath() });
 
   const json = (result: InvokeResult) => {
     const out = result.ok ? result : failure(result.error.code, escapeControls(withRemedy(result.error.message)));

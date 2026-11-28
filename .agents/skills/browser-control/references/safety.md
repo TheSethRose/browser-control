@@ -6,6 +6,7 @@ This skill drives the user's real, signed-in browser. Actions land on their real
 
 - **Inspect passively first.** Read the current DOM, take a screenshot, or check already-loaded data before navigating, reloading, or paginating.
 - **Go slowly.** Avoid tight scroll loops, bursts of reloads, repeated clicks, and replaying captured authenticated requests. For pagination or infinite scroll, advance one page at a time, wait at least 2 seconds, and stop after two pages add nothing new. Report the partial count and ask before continuing. Natural browsing is on by default (`--fast` or `natural off` opts out), but it only makes input look human — it never solves CAPTCHAs or challenges, does no fingerprint spoofing beyond `emulate`, and `WALL:`, `CHALLENGE:`, and `BLOCKED:` still stop and hand off.
+- **Site pacing.** Each site is `natural` (default), `fast`, or `careful`. A captcha or rate-limit wall makes its site careful for 24 hours (72 hours after 2 or more walls in 7 days): `--fast` and `natural off` are ignored there, pauses are longer, long text is typed, `read-urls` reads one URL at a time, and every result ends with a `# careful:` line. Slow down further with `pace careful <site> [hours]` if a site seems strained. You can never make a site faster or end a careful window yourself: run `pace request-fast <site> [reason]` and tell the user to click Allow in the Browser Control dropdown. Only the user can set `fast` or clear a wall.
 
 ## Stop on warning signs and hand off
 

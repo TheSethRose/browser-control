@@ -194,11 +194,13 @@ export interface PasteDecision {
   secure: boolean;
   keys?: boolean;
   noPaste?: boolean;
+  /** A careful site (after a wall) types every character. */
+  careful?: boolean;
 }
 
 /** Paste (insert all but the last character, then a real final key) only for long natural text. */
 export function shouldPaste(d: PasteDecision): boolean {
-  return d.natural && !d.secure && d.keys !== true && d.noPaste !== true && d.chars >= PASTE_MIN_CHARS;
+  return d.natural && !d.secure && d.keys !== true && d.noPaste !== true && d.careful !== true && d.chars >= PASTE_MIN_CHARS;
 }
 
 const clamp = (n: number, min: number, max: number): number => Math.min(max, Math.max(min, n));

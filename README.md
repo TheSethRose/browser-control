@@ -157,8 +157,8 @@ these commands: `start`, `eval`, `nav`, `close`, `tabs`, `call`, `ops`, `default
 `timing`, `check-update`, `stop --force` and `extension`. It also exposes page helpers through the
 daemon (`snap`, `text`, `form`, `query`, `read-urls`, `ocr`, `shot`, `click`, `hover`, `type`,
 `select`, `upload`, `drag`, `wait`, `key`, `fill`, `do`, `dialog`, `emulate`, `handoff`,
-`value`, `verdict`, `health`, `styles`, `issues`, `perf`, `notes`, `flow`, `recipe`, `script` and
-`solve_captcha`). On
+`value`, `verdict`, `health`, `styles`, `issues`, `perf`, `notes`, `flow`, `recipe`, `script`,
+`pace` and `solve_captcha`). On
 CDP tabs they inject `src/page-helpers.js.txt` once per document. On extension tabs the
 extension runs the same helper. They add no capability operations. `SKILL.md` lists every command and flag.
 
@@ -179,6 +179,25 @@ commands (default 200) and lists the 5 slowest. `BROWSER_CONTROL_TIMING=off` tur
 path (number and id segments normalised), and the same full set of controls by label, role and type.
 Otherwise it refuses with `RECIPE_MISMATCH` and runs nothing. Secret values are never saved; they must be
 `{{param}}` placeholders filled at run time. Recipes live in `~/.config/browser-control/recipes/<site>/`.
+
+Pacing is set per site (host[:port]) in `~/.config/browser-control/pacing.json` (mode 0600), with
+three levels:
+
+- `natural` (default): today's behaviour, including the global `natural` switch and `--fast`.
+- `fast`: every command on the site runs as if `--fast` was passed. Only the user can turn it on,
+  by clicking Allow in the Browser Control extension dropdown.
+- `careful`: set for 24 hours after a captcha or rate-limit wall on the site (72 hours when the
+  site had 2 or more walls in 7 days; one wall seen by several commands within 10 minutes counts
+  once). Natural pacing is forced and `--fast` and `natural off` are ignored there; think pauses
+  are 400–900 ms, same-host navs wait 4–7 s, long text is typed instead of pasted, and `read-urls`
+  reads one URL at a time. Every result on the site ends with
+  `# careful: <kind> wall seen on <host>; slowed until <time>`.
+
+`pace status [site]` shows levels, careful-until times, and pending requests. The agent can only
+slow down: `pace careful <site> [hours]` and `pace natural <site>` (fast back to natural; it never
+ends a careful window). `pace request-fast <site> [reason]` asks the user and changes nothing.
+No command, flag, environment variable, or MCP route sets `fast` or clears a wall; only the user
+can, from the extension dropdown.
 
 One long-running process answers requests over a Unix socket. Every command starts the
 daemon if it isn't running. The daemon connects on the first call that needs a browser. It

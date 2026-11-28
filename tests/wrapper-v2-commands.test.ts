@@ -304,6 +304,18 @@ describe("wrapper timing and paste flags", () => {
     expect(req.query).toBe("?last=50&site=a.test%3A8080&json=1");
   });
 
+  test("pace sends its subcommand, site, hours and reason to the daemon", async () => {
+    const status = await call("pace");
+    expect(status.path).toBe("/page/pace");
+    expect(JSON.parse(status.body)).toEqual({ sub: "status" });
+    expect(JSON.parse((await call("pace", "careful", "a.test", "6")).body)).toEqual({ sub: "careful", site: "a.test", hours: "6" });
+    expect(JSON.parse((await call("pace", "request-fast", "a.test", "bulk", "export")).body)).toEqual({
+      sub: "request-fast",
+      site: "a.test",
+      reason: "bulk export",
+    });
+  });
+
   test("timing rejects a bad --last, and --json stays timing-only", async () => {
     expect((await bc("timing", "--last", "x")).stdout).toContain("INPUT_INVALID");
     expect((await bc("snap", "--json")).stdout).toContain("INPUT_INVALID");

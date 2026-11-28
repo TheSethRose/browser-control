@@ -78,6 +78,9 @@
 #   flow <record|save|run|list|show|rm> [name] [--site <s>] [--param k=v] [--where f=v] [--fields a,b] [--limit <n>]
 #   recipe save <name> '<steps-json>' [--param k=v] | recipe run <name> [--param k=v] [--allow-changed]
 #   recipe <list|show|rm> [name] [--site <s>]   saved do-steps, replayed only on an exact page match
+#   pace status [site] | pace careful <site> [hours] | pace natural <site> | pace request-fast <site> [reason]
+#                                     per-site speed: natural, fast (only the user sets it, in the extension
+#                                     dropdown), careful (24-72 h after a captcha or rate-limit wall)
 #
 # A <ref> is e12 (from snap), f2:e5 (inside iframe 2), a41 (from snap --ax), or a control's
 # visible label in quotes. Every page command takes a targetId last or --match <text>.
@@ -395,7 +398,7 @@ max_time=""; new_window=""; keep_open=""; new_tab=""
 no_paste=""; last=""; json_out=""
 params_list=(); where_list=()
 args=()
-case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | type | select | upload | drag | wait | key | value | shot | nav | eval | close | fill | do | verdict | health | styles | issues | perf | dialog | emulate | handoff | solve_captcha | notes | flow | recipe | script | timing)
+case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | type | select | upload | drag | wait | key | value | shot | nav | eval | close | fill | do | verdict | health | styles | issues | perf | dialog | emulate | handoff | solve_captcha | notes | flow | recipe | script | timing | pace)
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --match) match="${2:?--match needs text from the tab url or title}"; shift 2 ;;
@@ -793,6 +796,14 @@ case "$cmd" in
     run POST "page/script$(query "$(arg 1)")" "$input}"
     ;;
   verdict | health) run POST "page/$cmd$(query "$(arg 0)")" '{}' ;;
+  pace)
+    sub="$(arg 0)"; [[ -n "$sub" ]] || sub="status"
+    input='{"sub":'"$(json_str "$sub")"
+    [[ -z "$(arg 1)" ]] || input+=',"site":'"$(json_str "$(arg 1)")"
+    if [[ "$sub" == careful && -n "$(arg 2)" ]]; then input+=',"hours":'"$(json_str "$(arg 2)")"
+    elif [[ "$sub" == request-fast && ${#args[@]} -ge 3 ]]; then input+=',"reason":'"$(json_str "${args[*]:2}")"; fi
+    run POST "page/pace$(query "")" "$input}"
+    ;;
   timing)
     tq=""
     if [[ -n "$last" ]]; then

@@ -6,6 +6,7 @@
  * DevTools inspection (`styles`, `issues`, `perf`), site notes, saved GET flows, and `script`.
  */
 import type { InvokeResult } from "@agent-software/core";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
@@ -47,6 +48,7 @@ import {
 } from "./flows";
 import { drawMarksOnImage, type MarkBox } from "./marks";
 import {
+  CAREFUL_PAGINATION_WINDOW_MS,
   DEFAULT_VIEWPORT,
   PAGINATION_WINDOW_MS,
   isNaturalEnabled,
@@ -65,6 +67,17 @@ import {
 } from "./natural";
 import { appendNote, approveNote, getNote, listNotes, normalizeSite, noteHeaderForUrl, removeNote, setNote } from "./notes";
 import { recognizeText, type Recognizer } from "./ocr";
+import {
+  carefulInfo,
+  carefulLine,
+  effectiveLevel,
+  hasCarefulHost,
+  loadPacing,
+  recordWall,
+  runPaceCommand,
+  updatePacing,
+  type PaceLevel,
+} from "./pacing";
 import {
   buildRecipe,
   fillRecipeSteps,
@@ -121,7 +134,7 @@ const DIALOG_HINT = "the page stopped responding; a JavaScript dialog is probabl
 const PAGE_ACTIONS = [
   "snap", "text", "form", "query", "read-urls", "ocr", "shot", "click", "hover", "type", "select",
   "upload", "drag", "wait", "key", "fill", "do", "value", "nav", "verdict", "health",
-  "styles", "issues", "perf", "dialog", "emulate", "handoff", "notes", "flow", "recipe", "script", "solve_captcha",
+  "styles", "issues", "perf", "dialog", "emulate", "handoff", "notes", "flow", "recipe", "script", "solve_captcha", "pace",
 ] as const;
 
 const DEFAULT_HANDOFF_TIMEOUT_MS = 10 * 60 * 1000;
@@ -331,6 +344,8 @@ export function createPageHelperHandler(
     /** Qualify a short extension tab id with its browser; defaults to the registered extension backend. */
     extensionResolveKey?: (targetId: string) => string | undefined;
     challengeWaitMaxMs?: number;
+    /** Per-site pacing state file; the daemon passes `pacing.json`. Without it every site is natural. */
+    pacingFile?: string;
   } = {},
 ) {
   const daemonSessionId = options.sessionId ?? randomUUID().slice(0, 12);
@@ -344,17 +359,23 @@ export function createPageHelperHandler(
     if (host === "") return;
     siteByTab.set(tabKeyOf(tab), host);
     noteTimingSite(host);
+    const pace = paceStore.getStore();
+    if (pace) pace.lastHost = host;
   };
   const rng = options.rng ?? Math.random;
   /** Natural typing speed for this daemon session, drawn once (0.85-1.15) on the first use. */
   let typingSpeed: number | undefined;
   const typingSpeedFactor = (): number => (typingSpeed ??= 0.85 + rng() * 0.3);
   const now = options.now ?? (() => Date.now());
+  /** The running command's site pacing; a careful site forces natural pacing whatever the call or switch says. */
+  const paceStore = new AsyncLocalStorage<{ host: string; level: PaceLevel; lastHost?: string }>();
+  const careful = (): boolean => paceStore.getStore()?.level === "careful";
   /** `_natural` is the wrapper caller's resolved on/off switch, so status and dispatch agree. */
   const isNatural = (input: Json): boolean =>
-    input["fast"] !== true && typeof input["_natural"] === "boolean"
+    careful() ||
+    (input["fast"] !== true && typeof input["_natural"] === "boolean"
       ? (input["_natural"] as boolean)
-      : isNaturalEnabled(input, { defaultEnabled: options.naturalDefault });
+      : isNaturalEnabled(input, { defaultEnabled: options.naturalDefault }));
   /** Per-tab pointer state keyed by resolved top-level target id (without frame suffix). */
   const motionByTab = new Map<string, { pointer?: Point2D; viewport?: Viewport }>();
   let implicitCdpTarget: string | undefined;
@@ -453,8 +474,8 @@ export function createPageHelperHandler(
     const prev = lastNavByTab.get(tabKeyOf(targetId));
     if (!prev || prev.host !== hostOf(url)) return;
     const gapMs = now() - prev.at;
-    if (gapMs > PAGINATION_WINDOW_MS) return;
-    const left = prev.at + planPaginationGap(rng) - now();
+    if (gapMs > (careful() ? CAREFUL_PAGINATION_WINDOW_MS : PAGINATION_WINDOW_MS)) return;
+    const left = prev.at + planPaginationGap(rng, careful()) - now();
     if (left > 0) await pause(left);
   }
 
@@ -1376,7 +1397,7 @@ export function createPageHelperHandler(
     const readable = typeof f.type === "string" && Array.isArray(f.flags);
     const secure = !readable || f.type === "password" || (f.flags as unknown[]).some((x) => /^(secure|trap|payment|cc)$/.test(String(x)));
     const chars = Array.from(text).length;
-    if (shouldPaste({ chars, natural: true, secure, keys: input["keys"] === true, noPaste: input["noPaste"] === true })) {
+    if (shouldPaste({ chars, natural: true, secure, keys: input["keys"] === true, noPaste: input["noPaste"] === true, careful: careful() })) {
       return { mode: "fast", note: `\n# pasted ${chars} chars (long text)` };
     }
     if (!readable || secure || f.type === "number") return { mode, fieldKind: "none", note: "" };
@@ -1963,7 +1984,7 @@ export function createPageHelperHandler(
         const text = input["text"];
         const natural = isNatural(input);
         const mode: "human" | "fast" | "keys" =
-          input["fast"] === true ? "fast" : input["keys"] === true ? "keys" : natural ? "human" : "fast";
+          input["fast"] === true && !careful() ? "fast" : input["keys"] === true ? "keys" : natural ? "human" : "fast";
         if (input["focused"] === true) {
           const g = await evalHelper({ kind: "bc", method: "guardFocused" }, targetId);
           if (!g.ok) return g;
@@ -3086,6 +3107,52 @@ export function createPageHelperHandler(
     const { extensionTarget, cdpTarget } = resolved;
     if (rawTargetId === undefined) implicitCdpTarget = cdpTarget;
     const targetId = rawTargetId ?? extensionTarget;
+    const file = options.pacingFile;
+    // A nested command (nav --snap, recipe run) runs inside its caller's pacing.
+    if (!file || action === "pace" || paceStore.getStore()) return runPageAction(action, input, rawTargetId, resolved, targetId);
+    const state = loadPacing(file);
+    let host = action === "nav" ? hostOf(String(input["url"] ?? "")) : (siteByTab.get(tabKeyOf(targetId)) ?? "");
+    if (host === "" && action !== "nav" && hasCarefulHost(state, now())) {
+      const read = await readProperty("host", targetId, { isolated: true, timeoutMs: 1_500 });
+      if (read.ok) host = valueOf(read).toLowerCase();
+    }
+    const level = effectiveLevel(state, host, now());
+    const fastIgnored = level === "careful" && input["fast"] === true;
+    const paced: Json =
+      level === "fast" && input["natural"] !== true ? { ...input, fast: true } : fastIgnored ? { ...input, fast: undefined } : input;
+    const ctx: { host: string; level: PaceLevel; lastHost?: string } = { host, level };
+    const res = await paceStore.run(ctx, () => runPageAction(action, paced, rawTargetId, resolved, targetId));
+    return withPacing(res, ctx.lastHost || host, fastIgnored, file, targetId);
+  }
+
+  /** Remember a captcha or rate-limit wall this result reports, then add the `# careful:` line on a careful host. */
+  async function withPacing(res: InvokeResult, knownHost: string, fastIgnored: boolean, file: string, targetId?: string): Promise<InvokeResult> {
+    const out = res.ok ? valueOf(res) : res.error.message;
+    const wall = /^# WALL: (captcha|rate-limit)\b/m.exec(out)?.[1] ?? (/^CHALLENGE: \S+ interactive challenge/m.test(out) ? "captcha" : undefined);
+    let host = knownHost;
+    if (host === "" && wall) {
+      const read = await readProperty("host", targetId, { isolated: true, timeoutMs: 1_500 });
+      if (read.ok) host = valueOf(read).toLowerCase();
+    }
+    if (host === "") return res;
+    let state = loadPacing(file);
+    if (wall && recordWall(state, host, wall, now()).recorded) {
+      try {
+        state = updatePacing(file, (s) => recordWall(s, host, wall, now()).state, now());
+      } catch {}
+    }
+    const info = carefulInfo(state, host, now());
+    return info ? withFallback(res, carefulLine(host, info, fastIgnored)) : res;
+  }
+
+  async function runPageAction(
+    action: string,
+    input: Json,
+    rawTargetId: string | undefined,
+    resolved: Awaited<ReturnType<typeof resolveTargetBackend>>,
+    targetId: string | undefined,
+  ): Promise<InvokeResult> {
+    const { cdpTarget } = resolved;
     const quiet = input["quiet"] === true;
     noteTimingNatural(isNatural(input));
     noteTimingSite(siteByTab.get(tabKeyOf(targetId)) ?? "");
@@ -3174,9 +3241,13 @@ export function createPageHelperHandler(
       }
 
       case "read-urls": {
+        const urls = Array.isArray(input["urls"]) ? input["urls"].map(String) : [];
+        const state = options.pacingFile ? loadPacing(options.pacingFile) : undefined;
+        // One careful host among the tab and the URLs reads them one at a time.
+        const slow = careful() || (state !== undefined && urls.some((u) => carefulInfo(state, hostOf(u), now()) !== undefined));
         const opts: Json = {
           urls: input["urls"],
-          ...(Number(input["concurrency"]) > 0 ? { concurrency: Number(input["concurrency"]) } : {}),
+          ...(slow ? { concurrency: 1 } : Number(input["concurrency"]) > 0 ? { concurrency: Number(input["concurrency"]) } : {}),
           ...(Number(input["timeoutMs"]) > 0 ? { timeoutMs: Number(input["timeoutMs"]) } : {}),
           ...(Number(input["maxChars"]) > 0 ? { maxChars: Number(input["maxChars"]) } : {}),
         };
@@ -3418,8 +3489,8 @@ export function createPageHelperHandler(
             if (stopped) break;
           }
           // Think pause before the next step: skip after `wait` (already idle) and on a fast step.
-          if (naturalPacing && !isLastStep && step.input["fast"] !== true && step.action !== "wait") {
-            const { want, sleepMs } = planThinkPauseDetail(rng, now() - settleStartedAt);
+          if (naturalPacing && !isLastStep && (step.input["fast"] !== true || careful()) && step.action !== "wait") {
+            const { want, sleepMs } = planThinkPauseDetail(rng, now() - settleStartedAt, careful());
             if (sleepMs > 0) await pause(sleepMs);
             pacingTrace?.push({ after: i + 1, planned: want, slept: sleepMs });
           }
@@ -3752,6 +3823,12 @@ export function createPageHelperHandler(
 
       case "recipe":
         return handleRecipe(input, targetId);
+
+      case "pace": {
+        if (!options.pacingFile) return failure("EXECUTION_FAILED", "UNAVAILABLE: site pacing runs in the daemon only");
+        const reply = runPaceCommand(input, options.pacingFile, normalizeSite, now());
+        return reply.ok ? success(reply.text) : failure(reply.code, reply.message);
+      }
 
       case "script":
         return runScript(input, targetId);

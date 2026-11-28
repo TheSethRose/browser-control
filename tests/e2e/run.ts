@@ -645,6 +645,21 @@ async function main(): Promise<number> {
         record("timing-log", /# timing: \d+ commands?/.test(timingOut) && /typing/.test(timingOut), timingOut);
         if (longTab) await bc(["close", longTab]);
       },
+      "site-pacing": async () => {
+        // A captcha wall makes its host careful: `pace status` says so, and a --fast command there is slowed anyway.
+        await bc(["call", "clear_target"]);
+        const wallNav = await check("site-pacing-wall", ["nav", `${base}/challenge`], /CHALLENGE:/);
+        const wallTab = /"targetId":"(extension:[^"]+)"/.exec(wallNav)?.[1] ?? "";
+        const host = new URL(base).host.replace(/\./g, "\\.");
+        await check("site-pacing-status", ["pace", "status"], new RegExp(`^${host}  careful until \\S+ \\(captcha wall\\)`, "m"));
+        await check("site-pacing-refuses-fast", ["pace", "fast", new URL(base).host], /REFUSED: only the user/);
+        await check(
+          "site-pacing-fast-ignored",
+          ["nav", "--fast", `${base}/`, ...(wallTab ? [wallTab] : [])],
+          new RegExp(`# careful: captcha wall seen on ${host}; slowed until \\S+ \\(--fast ignored\\)`),
+        );
+        if (wallTab) await bc(["close", wallTab]);
+      },
       "busy-page-rerun": async () => {
         // A browser-side tabs.update commits a new document while a helper call waits on a busy page.
         // Chrome never answers the old document's executeScript; the call must rerun on the new page.
@@ -728,7 +743,11 @@ async function main(): Promise<number> {
         else recordSkip("stale-extension", `commit ${oldCommit} not present in this clone (fetch full history)`);
       },
     };
-    for (const name of sections) await runs[name]();
+    for (const name of sections) {
+      await runs[name]();
+      // Walls one section meets must not slow the next; each section starts with every site natural.
+      rmSync(join(xdg, "browser-control", "pacing.json"), { force: true });
+    }
     return results.some((r) => !r.ok) ? 1 : 0;
   } catch (error) {
     record("runner", false, String(error instanceof Error ? error.stack : error));

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { InvokeResult } from "@agent-software/core";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import {
   planThinkPause,
 } from "../src/natural";
 import { PAGE_HELPERS_SOURCE, PAGE_HELPERS_VERSION } from "../src/page-helpers";
+import { loadPacing } from "../src/pacing";
 import { createPageHelperHandler } from "../src/page-runner";
 
 type Call = { op: string; input: Record<string, unknown> };
@@ -26,6 +27,8 @@ type MockOptions = {
   onNavigate?: () => void;
   /** Tab a session nav lands on, as the backend picks it (#45 session tab reuse). */
   sessionTab?: string;
+  /** What `__bc.wall()` reports after a nav. */
+  wall?: string;
 };
 
 /**
@@ -49,8 +52,8 @@ function makeMock(options: MockOptions = {}) {
     }
     // A normal page: the bot-challenge probe answers its complete `{skip,url}` readback.
     if (expr.includes("responseStatus") && expr.includes("visibleSelectors")) return ok(JSON.stringify({ skip: true, url }));
-    if (expr.includes("location.href, __bc.chars()")) return ok(`${url}\n${options.chars ?? 0}\n`);
-    if (expr.includes("location.href, __bc.wall()")) return ok(`${url}\n`);
+    if (expr.includes("location.href, __bc.chars()")) return ok(`${url}\n${options.chars ?? 0}\n${options.wall ?? ""}`);
+    if (expr.includes("location.href, __bc.wall()")) return ok(`${url}\n${options.wall ?? ""}`);
     if (expr.includes("__bc.chars()")) return ok(options.chars ?? 0);
     if (expr.includes("__bc.point")) {
       const detail = JSON.stringify({
@@ -479,5 +482,78 @@ describe("text --scroll pace", () => {
     expect(PAGE_HELPERS_SOURCE).not.toContain("Runtime.enable");
     const shipped = readFileSync(new URL("../extension/page-helpers.js", import.meta.url), "utf8");
     expect(shipped).toBe(PAGE_HELPERS_SOURCE);
+  });
+});
+
+describe("site pacing levels", () => {
+  const T0 = new Date(0).toISOString();
+  const withState = (state: Record<string, unknown>, options: MockOptions = {}) => {
+    const pacingFile = join(cfgDir, "browser-control-pacing.json");
+    writeFileSync(pacingFile, JSON.stringify({ version: 1, sites: {}, walls: {}, requests: {}, ...state }));
+    return { pacingFile, ...pane({ chars: 4_000, ...options }, { pacingFile }) };
+  };
+  const out = (res: InvokeResult) => (res.ok ? String((res.data as Record<string, unknown>)["value"]) : res.error.message);
+  const captchaAtT0 = { walls: { "a.test": [{ kind: "captcha", at: T0 }] } };
+  const tabSteps = { steps: [{ key: "Tab" }, { key: "Tab" }, { key: "Tab" }], quiet: true };
+
+  test("a fast host runs as if --fast was passed, unless the call asks for natural", async () => {
+    const { clock, handle } = withState({ sites: { "a.test": { level: "fast", setAt: T0 } } });
+    expect((await handle("nav", { url: "https://a.test/1" })).ok).toBe(true);
+    expect((await handle("do", tabSteps)).ok).toBe(true);
+    expect(clock.thinkPauses()).toEqual([]);
+    expect((await handle("do", { ...tabSteps, natural: true })).ok).toBe(true);
+    expect(clock.thinkPauses()).toEqual([290, 290]);
+  });
+
+  test("a careful host ignores --fast and the off switch, pauses 400-900 ms, and says why", async () => {
+    process.env["BROWSER_CONTROL_NATURAL"] = "off";
+    const { clock, handle } = withState(captchaAtT0);
+    const nav = await handle("nav", { url: "https://a.test/1", fast: true });
+    expect(out(nav)).toContain("# careful: captcha wall seen on a.test; slowed until 1970-01-02T00:00:00.000Z (--fast ignored)");
+    const res = await handle("do", { ...tabSteps, fast: true, steps: [{ key: "Tab" }, { key: "Tab", fast: true }, { key: "Tab" }] });
+    expect(clock.sleeps.filter((ms) => ms === 650)).toEqual([650, 650]); // triangular(0.5, 400, 900)
+    expect(out(res).match(/^# careful:/gm)).toHaveLength(1);
+    const plain = await handle("key", { key: "Tab", quiet: true });
+    expect(out(plain)).toMatch(/# careful: .*slowed until [^(]*$/m);
+  });
+
+  test("a careful host spaces same-host navs 4-7 s apart", async () => {
+    const { clock, handle } = withState(captchaAtT0);
+    expect((await handle("nav", { url: "https://a.test/1" })).ok).toBe(true);
+    clock.advance(4_500);
+    expect((await handle("nav", { url: "https://a.test/2" })).ok).toBe(true);
+    expect(clock.sleeps).toEqual([1_000]); // 5500 ms gap from dispatch, 4500 already passed
+  });
+
+  test("read-urls reads one at a time when the tab or a URL is on a careful host", async () => {
+    const { mock, handle } = withState(captchaAtT0);
+    const concurrencyOf = async (urls: string[]) => {
+      mock.calls.length = 0;
+      await handle("read-urls", { urls, concurrency: 4 });
+      const expr = mock.calls.map((c) => String(c.input["expression"] ?? "")).find((e) => e.includes("readUrls"));
+      return /"concurrency":(\d+)/.exec(expr ?? "")?.[1];
+    };
+    expect((await handle("nav", { url: "https://b.test/1" })).ok).toBe(true);
+    expect(await concurrencyOf(["https://b.test/2"])).toBe("4");
+    expect(await concurrencyOf(["https://b.test/2", "https://a.test/x"])).toBe("1");
+  });
+
+  test("a wall is recorded once per host per 10 minutes, and two walls widen the window to 72 h", async () => {
+    const { clock, handle, pacingFile } = withState({}, { wall: "captcha" });
+    const first = await handle("nav", { url: "https://a.test/1" });
+    expect(out(first)).toContain("# WALL: captcha");
+    expect(out(first)).toContain("# careful: captcha wall seen on a.test; slowed until 1970-01-02T00:00:00.000Z");
+    await handle("nav", { url: "https://a.test/2" });
+    expect(loadPacing(pacingFile).walls["a.test"]).toHaveLength(1);
+    clock.advance(11 * 60_000);
+    const again = await handle("nav", { url: "https://a.test/3" });
+    expect(loadPacing(pacingFile).walls["a.test"]).toHaveLength(2);
+    expect(out(again)).toContain("slowed until 1970-01-04T00:11:00.000Z");
+  });
+
+  test("no pacing file means no levels and no extra lines", async () => {
+    const { handle } = pane({ wall: "captcha" });
+    expect(out(await handle("nav", { url: "https://a.test/1" }))).not.toContain("# careful:");
+    expect(out(await handle("pace", { sub: "status" }))).toContain("UNAVAILABLE");
   });
 });
