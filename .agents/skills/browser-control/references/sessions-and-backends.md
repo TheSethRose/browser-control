@@ -89,3 +89,11 @@ All 15 capability operations. Call them with `$BCD call <op> '<json>'`. Check ex
 - **MCP server** (the 15 raw operations only, not the `/page/*` helpers):
   `claude mcp add browser-control -- <skill-dir>/scripts/browser-control-mcp`
 - **Plain CLI wrapper:** `<skill-dir>/scripts/browser-control <op> '<json>'` sends operation calls through the same daemon.
+
+## 8. Where the time went (`timing`)
+
+The daemon logs one JSON line per command to `~/.cache/browser-control/timing.jsonl` (honours `XDG_CACHE_HOME`, mode 0600): `{t, cmd, site, ok, totalMs, pauseMs, typeMs, waitMs, natural}`. `site` is the tab's host only. Typed text, URLs with paths, selectors, labels and argument values are never logged. Past 2 MB the file rolls to `timing.1.jsonl`, so both stay near 4 MB. A logging failure never fails or slows a command. `BROWSER_CONTROL_TIMING=off` turns it off.
+
+- `$BCD timing` summarizes the last 200 commands: count, total, and the split between pause (think pauses, nav dwell, pagination gap, pointer dwell/hold), typing, page wait (waits, settles, navigation load), and other, plus the 5 slowest commands.
+- `--last <n>` changes the window, `--site <host>` keeps one host, and `--json` prints the raw rows.
+- Status probes and `timing` itself are not logged.

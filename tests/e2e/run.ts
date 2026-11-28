@@ -258,6 +258,8 @@ async function main(): Promise<number> {
   const env = {
     ...inherited,
     XDG_CONFIG_HOME: xdg,
+    // The timing log lands here, never in the user's own cache.
+    XDG_CACHE_HOME: join(xdg, "cache"),
     BROWSER_CONTROL_BACKENDS: "extension",
     BROWSER_CONTROL_DAEMON_DIR: daemonDir,
     // The pacing check reads each planned think pause from the `do` output; without this the daemon adds no
@@ -619,17 +621,44 @@ async function main(): Promise<number> {
       "natural-fill-5": () => fillRun(5),
       "natural-type-600": async () => {
         // A 600-character natural type in one step must not hit a per-call timer, and must read back exactly.
+        // "no-paste" keeps it typed key by key; long text pastes by default.
         const longText = Array.from({ length: 600 }, (_, i) => "abcdefghij klmnopqrst uvwxyz.,"[i % 30]).join("");
         await bc(["call", "clear_target"]);
         const longNav = await bc(["nav", `${base}/form`]);
         const longTab = /"targetId":"(extension:[^"]+)"/.exec(longNav)?.[1] ?? "";
         const typeT0 = Date.now();
-        const longOut = await bc(["do", JSON.stringify([{ type: ["Notes", longText] }])], 300_000);
+        const longOut = await bc(["do", JSON.stringify([{ type: ["Notes", longText, "no-paste"] }])], 300_000);
         const typeMs = Date.now() - typeT0;
         const longGot = await evalJs(`String(document.getElementById('f-notes').value === ${JSON.stringify(longText)})`);
         record("natural-type-600", !/FAILED|STOPPED/.test(longOut) && /true/.test(longGot), `${longGot} ${typeMs}ms :: ${longOut}`);
         console.log(`TIMING natural-type-600 ms=${typeMs}`);
+        // The default path pastes the same text (insert, then one real final key) and reads it back exactly.
+        await evalJs("document.getElementById('f-notes').value = ''; 1");
+        const pasteOut = await bc(["do", JSON.stringify([{ type: ["Notes", longText] }])], 60_000);
+        const pasteGot = await evalJs(`String(document.getElementById('f-notes').value === ${JSON.stringify(longText)})`);
+        record(
+          "paste-type-600",
+          !/FAILED|STOPPED/.test(pasteOut) && /# pasted 600 chars \(long text\)/.test(pasteOut) && /true/.test(pasteGot),
+          `${pasteGot} :: ${pasteOut}`,
+        );
+        const timingOut = await bc(["timing", "--last", "5"]);
+        record("timing-log", /# timing: \d+ commands?/.test(timingOut) && /typing/.test(timingOut), timingOut);
         if (longTab) await bc(["close", longTab]);
+      },
+      "site-pacing": async () => {
+        // A captcha wall makes its host careful: `pace status` says so, and a --fast command there is slowed anyway.
+        await bc(["call", "clear_target"]);
+        const wallNav = await check("site-pacing-wall", ["nav", `${base}/challenge`], /CHALLENGE:/);
+        const wallTab = /"targetId":"(extension:[^"]+)"/.exec(wallNav)?.[1] ?? "";
+        const host = new URL(base).host.replace(/\./g, "\\.");
+        await check("site-pacing-status", ["pace", "status"], new RegExp(`^${host}  careful until \\S+ \\(captcha wall\\)`, "m"));
+        await check("site-pacing-refuses-fast", ["pace", "fast", new URL(base).host], /REFUSED: only the user/);
+        await check(
+          "site-pacing-fast-ignored",
+          ["nav", "--fast", `${base}/`, ...(wallTab ? [wallTab] : [])],
+          new RegExp(`# careful: captcha wall seen on ${host}; slowed until \\S+ \\(--fast ignored\\)`),
+        );
+        if (wallTab) await bc(["close", wallTab]);
       },
       "busy-page-rerun": async () => {
         // A browser-side tabs.update commits a new document while a helper call waits on a busy page.
@@ -669,6 +698,25 @@ async function main(): Promise<number> {
         );
         if (busyTab) await bc(["close", busyTab]);
       },
+      recipe: async () => {
+        // Save once, reload, snap offers it, run it with a param; a relabelled control then refuses with nothing typed.
+        await bc(["call", "clear_target"]);
+        const recipeTab = /"targetId":"(extension:[^"]+)"/.exec(await bc(["nav", `${base}/form`]))?.[1] ?? "";
+        const recipeSteps = JSON.stringify([{ type: ["Full name", "Ada Lovelace"] }, { select: ["Country", "Canada"] }, { click: "Accept terms" }]);
+        await check("recipe-save", ["recipe", "save", "e2e-signup", recipeSteps, "--param", "who=Ada Lovelace"], /saved recipe e2e-signup .*3 step\(s\)/);
+        await bc(["nav", `${base}/form`, recipeTab]);
+        await check("recipe-offered", ["snap"], /# recipe: e2e-signup \(exact match\) .*--param who=<who>/);
+        const ran = await check("recipe-run", ["recipe", "run", "e2e-signup", "--param", "who=Grace Hopper"], /# recipe e2e-signup: exact match/, 120_000);
+        const recipeRead = "[document.getElementById('f-name').value, document.getElementById('f-country').value, String(document.getElementById('f-terms').checked)].join('|')";
+        const got = await evalJs(recipeRead);
+        record("recipe-run-values", got.includes("Grace Hopper|ca|true") && !/FAILED|STOPPED/.test(ran), `${got} :: ${ran}`);
+        await bc(["nav", `${base}/form`, recipeTab]);
+        await evalJs("document.getElementById('f-terms').parentElement.lastChild.textContent = ' Agree'; 1");
+        await check("recipe-changed-not-offered", ["snap"], /^(?![\s\S]*# recipe:)/);
+        await check("recipe-mismatch", ["recipe", "run", "e2e-signup", "--param", "who=Nobody"], /RECIPE_MISMATCH: .*missing: checkbox \\?"Accept terms/);
+        await checkEval("recipe-mismatch-untouched", "document.getElementById('f-name').value === '' ? 'empty' : 'typed'", /empty/);
+        if (recipeTab) await bc(["close", recipeTab]);
+      },
       "backends-file": async () => {
         // The backends file the wrapper writes steers the shipped daemon and outranks the env var.
         const tid = /extension:[A-Za-z0-9:@-]*[A-Za-z0-9]/.exec(await bc(["tabs"]))?.[0] ?? "";
@@ -695,7 +743,11 @@ async function main(): Promise<number> {
         else recordSkip("stale-extension", `commit ${oldCommit} not present in this clone (fetch full history)`);
       },
     };
-    for (const name of sections) await runs[name]();
+    for (const name of sections) {
+      await runs[name]();
+      // Walls one section meets must not slow the next; each section starts with every site natural.
+      rmSync(join(xdg, "browser-control", "pacing.json"), { force: true });
+    }
     return results.some((r) => !r.ok) ? 1 : 0;
   } catch (error) {
     record("runner", false, String(error instanceof Error ? error.stack : error));

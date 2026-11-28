@@ -69,19 +69,22 @@ Page commands take `[targetId]` last, `--match <text>`, `--quiet`, and `--no-bou
 | `dialog accept [promptText] [targetId]` / `dialog dismiss [targetId]` | Answer an open JavaScript alert, confirm, prompt, or beforeunload. A trailing token that looks like a targetId is the target, never prompt text. A release a dialog blocked prints `# HELD: …` and is never re-sent. |
 | `emulate [--viewport WxH[@scale]] [--mobile] [--color-scheme dark\|light] [--reduced-motion] [--offline] [--ua <str>] [--reset]` | Device, media, network, and user-agent emulation for one tab; `--reset` clears all of it. |
 | `handoff <message> [--timeout <s>]` | Bring the tab forward with a "Your turn" card and your message, wait for the user to click Continue (default 10 min), then continue. Also `page.handoff()` in `script`. |
-| `type [--fast] [--keys] <ref\|label> <text>` / `--focused [--fast] <t>` | Click, replace text with natural human typing (cadence, hold times, occasional self-corrected typos; `--fast` for instant insert + real last key; `--keys` for fast raw key events; handles `date`/`time`/`range`/`color`, grid cells, focus swaps), read back. Refuses `trap` & `payment`. |
+| `type [--fast] [--keys] [--no-paste] <ref\|label> <text>` / `--focused [--fast] <t>` | Click, replace text with natural human typing (cadence, hold times, occasional self-corrected typos; `--fast` for instant insert + real last key; `--keys` for fast raw key events; handles `date`/`time`/`range`/`color`, grid cells, focus swaps), read back. Natural text of 200+ chars is pasted (insert + real last key, `# pasted <n> chars (long text)`) except in secure fields; `--no-paste` types every key. Refuses `trap` & `payment`. |
 | `select <ref\|label> <option>` | Choose option in native `<select>` (no OS menu) or ARIA combobox. |
 | `upload <ref\|label> <path>` | Attach file to `<input type="file">` without OS picker. |
 | `drag [--fast] <from> <to> [--side before\|after]` | HTML5 drag-and-drop (`Input.setInterceptDrags`) or mouse drag; reports new sortable list position. |
 | `wait [--text <t>] [--selector <css>] [--url <u>] [--timeout <ms>]` | Wait until all conditions match (default 10 s, max 60 s). |
 | `key [--fast] <Enter\|Tab\|Escape\|Backspace\|ArrowDown\|ArrowUp\|Space>` | Dispatch key press (natural hold by default). |
-| `fill [--fast] '{"<r\|l>":"<t>",…}'` / `do [--fast] '[…]'` | Batch fields or steps (`click`, `type`, `select`, `upload`, `drag`, `wait`, `key`); heals unique redrawn refs; stops on failure, mismatch, host change, or `# WALL:`. |
+| `fill [--fast] [--no-paste] '{"<r\|l>":"<t>",…}'` / `do [--fast] [--no-paste] '[…]'` | Batch fields or steps (`click`, `type`, `select`, `upload`, `drag`, `wait`, `key`); heals unique redrawn refs; stops on failure, mismatch, host change, or `# WALL:`. |
 | `script [--fast] '<js>' [--timeout <ms>] [--out <p>]` | Single-call JS loop with `page` API and persistent session `state`; `--out file.csv` exports object lists to CSV. |
 | `notes <get\|set\|append\|rm\|approve\|list> [site] [text]` | Per-site agent memory shown at top of `snap` (quarantined until 3 sessions/2 days or `approve`). |
 | `flow <record\|save\|run\|list\|show\|rm> [name] [--site <s>] [--param k=v] [--where f=v] [--fields a,b] [--limit <n>]` | Save and replay read-only first-party GET JSON endpoints via in-tab `fetch()` with shape-drift checks. |
+| `recipe save <name> '<steps>' [--param k=v]` / `recipe run <name> [--param k=v] [--allow-changed]` / `recipe <list\|show\|rm> [name] [--site <s>]` | Save `do` steps once and replay them without guessing, only on an exact page match (`RECIPE_MISMATCH` otherwise). `snap`/`form` print `# recipe:` for exact matches. Secrets only as `{{param}}`. |
 | `styles <r\|css> [--properties a,b]` / `issues [--kind <k>] [--clear]` / `perf [--reload] [--duration <ms>]` | Matched CSS rules (`--properties` limits which CSS properties print), DevTools Audits issues (cookies stripped), and FCP/LCP/CLS/TBT/long-task traces. |
 | `ocr [--find <t>]` / `shot [--ref <r>] [--marks] [--full] [--png] [--to <p>]` | macOS Vision OCR (`x,y "text"`) for `# PICTURE PAGE` / CSS-pixel JPEG (`--marks` draws badges off-DOM on macOS). |
 | `verdict` / `health` / `eval '<js>'` / `call <op> ['<json>']` / `ops` / `status` | Submit verdict / page audit JSON / run JS (`-` stdin, `await`) / raw CDP op (blocks `Browser.close` & `*.crash*`) / daemon info. |
+| `timing [--last <n>] [--site <host>] [--json]` | Where the last n commands (default 200) spent time: pause / typing / page wait / other, plus the 5 slowest. Log: `~/.cache/browser-control/timing.jsonl` (no text, URLs or arguments; rolls at 2 MB); `BROWSER_CONTROL_TIMING=off` stops it. |
+| `pace status [site]` / `pace careful <site> [hours]` / `pace natural <site>` / `pace request-fast <site> [reason]` | Per-site speed: `natural` (default), `fast` (only the user turns it on, in the extension dropdown), `careful` (24 h after a captcha or rate-limit wall, 72 h after 2+ in a week: `--fast` ignored, slower pauses, no paste, `read-urls` one at a time, `# careful:` line). You may only slow a site down; to go faster, `request-fast` and tell the user. |
 | `check-update [--force]` | Check [GitHub repo](https://github.com/TheSethRose/browser-control) for a newer published version (cached 24 h). |
 
 Refs stay valid until replaced (`STALE_REF` → re-snap). `# WALL:` → stop and hand off. `CHALLENGE:` → follow its line: wait and re-read, or run `handoff`. `BLOCKED:` → stop and tell the user. Never retry or reload. `# PICTURE PAGE` → `ocr`, `click --xy`, `type --focused`. Failures print error JSON and exit 1.
@@ -93,7 +96,7 @@ Read only the reference the task needs:
 | Task | Reference |
 | --- | --- |
 | Account safety, approvals, save test, dispositions, handoff | `references/safety.md` |
-| Forms, select, upload, wait, drag, iframes, shadow DOM, dialogs, scroll/viewport | `references/dom-and-input.md` |
+| Forms, select, upload, wait, drag, iframes, shadow DOM, dialogs, scroll/viewport, recipes | `references/dom-and-input.md` |
 | Network capture/mocking, site JSON APIs (ServiceNow), downloads, cookies | `references/network-and-apis.md` |
 | Screenshots, PDFs, inspection/health, picture/canvas pages (`ocr`) | `references/visual-and-picture.md` |
 | Extension setup, backends (`extension`, `cdp`), browsers, tabs, raw CDP ops & MCP setup | `references/sessions-and-backends.md` |

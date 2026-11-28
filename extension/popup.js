@@ -1,3 +1,4 @@
+import { pacingView } from "./lib/pacing.js";
 import { GROUP_COLORS } from "./lib/settings.js";
 
 const SWATCH_CSS = {
@@ -110,6 +111,58 @@ function renderSettings(cfg = {}) {
   $("muteAgentTabs").checked = cfg.muteAgentTabs === true;
 }
 
+function node(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function decisionButton(label, className, action, host) {
+  const btn = node("button", className, label);
+  btn.addEventListener("click", () => decidePacing(action, host));
+  return btn;
+}
+
+let pacingKey = "";
+function renderPacing(summary) {
+  const key = JSON.stringify(summary ?? null);
+  if (key === pacingKey) return;
+  pacingKey = key;
+  const view = pacingView(summary);
+  $("pacingRequests").replaceChildren(
+    ...view.cards.map((c) => {
+      const card = node("div", "card");
+      const actions = node("div", "actions");
+      actions.append(decisionButton("Allow", "primary", "approveFast", c.host), decisionButton("Deny", "", "denyFast", c.host));
+      card.append(node("div", "grow title host", c.text), actions);
+      return card;
+    }),
+  );
+  $("pacingRequests").hidden = view.cards.length === 0;
+  $("pacingRows").replaceChildren(
+    ...view.rows.map((r) => {
+      const row = node("div", "row");
+      const text = node("div", "grow");
+      text.append(node("div", "host", r.host), node("p", "sub", r.status));
+      row.append(text, decisionButton(r.button, "link", r.action, r.host));
+      return row;
+    }),
+  );
+  $("pacingSection").hidden = view.rows.length === 0;
+}
+
+async function refreshPacing() {
+  const res = await chrome.runtime.sendMessage({ type: "pacing", action: "summary" }).catch(() => null);
+  renderPacing(res?.summary ?? null);
+}
+
+async function decidePacing(action, host) {
+  const res = await chrome.runtime.sendMessage({ type: "pacing", action, host }).catch(() => null);
+  if (res?.summary) renderPacing(res.summary);
+  else await refreshPacing();
+}
+
 async function refresh() {
   const s = await chrome.runtime.sendMessage({ type: "status" });
   last = s || {};
@@ -118,6 +171,7 @@ async function refresh() {
   renderSettings(last.settings);
   $("setupCmd").hidden = Boolean(last.hasToken);
   setValue($("portInput"), String(last.port || 49222));
+  refreshPacing();
   return last;
 }
 

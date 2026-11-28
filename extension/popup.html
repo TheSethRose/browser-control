@@ -40,6 +40,8 @@
       </div>
     </div>
 
+    <section id="pacingRequests" aria-live="polite" hidden></section>
+
     <section>
       <p class="label" id="accessLabel">Agent access</p>
       <div class="segmented" role="group" aria-labelledby="accessLabel">
@@ -97,6 +99,11 @@
         </div>
         <div class="row"><label for="muteAgentTabs">Mute agent tabs</label><input id="muteAgentTabs" class="switch" type="checkbox" role="switch" /></div>
       </div>
+    </section>
+
+    <section id="pacingSection" hidden>
+      <p class="label">Site pacing</p>
+      <div id="pacingRows" class="rows"></div>
     </section>
 
     <button id="toConnection2" class="nav">Connection &amp; advanced<span class="chev" aria-hidden="true">›</span></button>

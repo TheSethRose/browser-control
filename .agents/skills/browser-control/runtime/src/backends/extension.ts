@@ -13,6 +13,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { EventBuffer, eventMatches, type CdpEvent, type EventMatcher } from "../events";
+import { normalizeSite } from "../notes";
+import { handleRelayPacing, pacingFilePath } from "../pacing";
 import { PAGE_HELPERS_VERSION, type HelperStep, type NormalizedHelperCall } from "../page-helpers";
 import { isBlockedCdpMethod, isBrowserLevelMethod } from "../session";
 import { backendOrder, defaultTokenFilePath, readPrivateTokenSync } from "./router";
@@ -942,6 +944,8 @@ export type ExtensionBackendOptions = {
   chunkStreamTimeoutMs?: number;
   backpressureLimit?: number;
   now?: () => number;
+  /** Where the user's pacing decisions from the popup land; defaults to `pacing.json` in the config dir. */
+  pacingFile?: string;
 };
 
 export interface ExtensionBackend extends Backend {
@@ -1426,6 +1430,14 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
     }
     if (type === "event") {
       dispatchEvent(link, msg as { tabId?: unknown; sessionId?: unknown; method?: unknown; params?: unknown });
+      return;
+    }
+    // The user's pacing clicks. Only a paired, authenticated link reaches this line, which is the one
+    // way `fast` is set or a wall is cleared. An older extension never sends it; an older daemon ignores it.
+    if (type === "pacing") {
+      const reply = handleRelayPacing(msg, options.pacingFile ?? pacingFilePath(), normalizeSite, now());
+      const id = typeof msg["id"] === "number" ? msg["id"] : undefined;
+      link.outbound.enqueue([JSON.stringify({ type: "pacing.summary", ...(id !== undefined ? { id } : {}), ...reply })]).catch(() => {});
     }
   }
 

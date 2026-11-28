@@ -23,6 +23,9 @@
 #                                     Each call resolves it here (env, then file) and sends on/off, so status
 #                                     matches what runs
 #   ops | status | check-update [--force]
+#   timing [--last <n>] [--site <host>] [--json]   where the last n commands (default 200) spent
+#                                     their time: pause, typing, page wait, other, plus the 5 slowest.
+#                                     --json prints the raw rows. BROWSER_CONTROL_TIMING=off stops the log
 #
 # Chrome extension (no remote-debugging prompt):
 #   extension setup [extensionDir]    pair this machine and turn the extension backend on;
@@ -62,7 +65,8 @@
 #   emulate [--viewport WxH[@scale]] [--mobile] [--color-scheme dark|light]
 #           [--reduced-motion] [--offline] [--ua <str>] [--reset]
 #   handoff <message> [--timeout <s>]            overlay for the user, wait, then continue
-#   type [--fast] [--keys] <ref|label> <text> | type --focused [--fast] <text>
+#   type [--fast] [--keys] [--no-paste] <ref|label> <text> | type --focused [--fast] <text>
+#                                     natural typing pastes text of 200+ characters; --no-paste types it all
 #   select [--fast] <ref|label> <option> native <select> or ARIA combobox
 #   upload <ref|label> <path>         <input type="file"> (never opens OS picker)
 #   drag <from> <to> [--side before|after]        HTML5 drag-and-drop or mouse drag
@@ -72,6 +76,11 @@
 #   script '<js>' [--timeout <ms>] [--out <path>] Playwright-like loop with persistent `state`
 #   notes <get|set|append|rm|approve|list> [site] [text]
 #   flow <record|save|run|list|show|rm> [name] [--site <s>] [--param k=v] [--where f=v] [--fields a,b] [--limit <n>]
+#   recipe save <name> '<steps-json>' [--param k=v] | recipe run <name> [--param k=v] [--allow-changed]
+#   recipe <list|show|rm> [name] [--site <s>]   saved do-steps, replayed only on an exact page match
+#   pace status [site] | pace careful <site> [hours] | pace natural <site> | pace request-fast <site> [reason]
+#                                     per-site speed: natural, fast (only the user sets it, in the extension
+#                                     dropdown), careful (24-72 h after a captcha or rate-limit wall)
 #
 # A <ref> is e12 (from snap), f2:e5 (inside iframe 2), a41 (from snap --ax), or a control's
 # visible label in quotes. Every page command takes a targetId last or --match <text>.
@@ -379,15 +388,17 @@ cmd="${1:-}"; [[ $# -gt 0 ]] && shift
 # Flags may sit anywhere after the command; unknown --flags are rejected immediately.
 match=""; quiet=""; raw=""; all=false; ax=false; keys=false; fast=false; focused=false; marks=false; full=false; png=false; snap=""
 verify=false
+allow_changed=false
 scroll=false; reload=false; clear_flag=false
 find=""; within=""; max=""; until=""; xy=""; ref_flag=""; to=""; out_path=""
 wait_text=""; wait_selector=""; wait_url=""; timeout=""
 filter=""; limit=""; fields=""; concurrency=""; side=""; duration=""; kind=""; properties=""; site=""
 browser=""; viewport=""; color_scheme=""; ua=""; mobile=false; reduced_motion=false; offline=false; reset_flag=false
 max_time=""; new_window=""; keep_open=""; new_tab=""
+no_paste=""; last=""; json_out=""
 params_list=(); where_list=()
 args=()
-case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | type | select | upload | drag | wait | key | value | shot | nav | eval | close | fill | do | verdict | health | styles | issues | perf | dialog | emulate | handoff | solve_captcha | notes | flow | script)
+case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | type | select | upload | drag | wait | key | value | shot | nav | eval | close | fill | do | verdict | health | styles | issues | perf | dialog | emulate | handoff | solve_captcha | notes | flow | recipe | script | timing | pace)
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --match) match="${2:?--match needs text from the tab url or title}"; shift 2 ;;
@@ -406,6 +417,7 @@ case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | ty
       --reload) reload=true; shift ;;
       --clear) clear_flag=true; shift ;;
       --verify) verify=true; shift ;;
+      --allow-changed) allow_changed=true; shift ;;
       --find) find="${2:?--find needs text}"; shift 2 ;;
       --within) within="${2:?--within needs a ref or CSS selector}"; shift 2 ;;
       --max) max="${2:?--max needs a number}"; shift 2 ;;
@@ -439,6 +451,13 @@ case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | ty
         [[ "$cmd" == nav ]] || fail INPUT_INVALID "unknown flag: $1 ($1 works only with nav)"
         case "$1" in --new-window) new_window=1 ;; --new-tab) new_tab=1 ;; *) keep_open=1 ;; esac
         shift ;;
+      --no-paste)
+        [[ "$cmd" == type || "$cmd" == fill || "$cmd" == do ]] || fail INPUT_INVALID "unknown flag: $1 (--no-paste works only with type, fill and do)"
+        no_paste=1; shift ;;
+      --last) last="${2:?--last needs a number}"; shift 2 ;;
+      --json)
+        [[ "$cmd" == timing ]] || fail INPUT_INVALID "unknown flag: $1 (--json works only with timing)"
+        json_out=1; shift ;;
       --param) params_list+=("${2:?--param needs key=value}"); shift 2 ;;
       --where) where_list+=("${2:?--where needs field=value}"); shift 2 ;;
       --) shift; while [[ $# -gt 0 ]]; do args+=("$1"); shift; done ;;
@@ -649,7 +668,8 @@ case "$cmd" in
       exit 0
     fi
     [[ ${#args[@]} -ge 2 ]] || fail INPUT_INVALID "usage: browser-control-daemon type [--fast] [--keys] <ref|label> <text> [targetId]"
-    run POST "page/type$(query "$(arg 2)")" '{"ref":'"$(json_str "$(arg 0)")"',"text":'"$(json_str "$(arg 1)")"',"fast":'"$fast"',"keys":'"$keys"'}'
+    np=""; [[ -z "$no_paste" ]] || np=',"noPaste":true'
+    run POST "page/type$(query "$(arg 2)")" '{"ref":'"$(json_str "$(arg 0)")"',"text":'"$(json_str "$(arg 1)")"',"fast":'"$fast"',"keys":'"$keys"''"$np"'}'
     ;;
   select)
     [[ ${#args[@]} -ge 2 ]] || fail INPUT_INVALID "usage: browser-control-daemon select [--fast] <ref|label> <option> [targetId]"
@@ -693,12 +713,14 @@ case "$cmd" in
     ;;
   fill)
     [[ -n "$(arg 0)" ]] || fail INPUT_INVALID "usage: browser-control-daemon fill [--fast] '{\\\"<ref|label>\\\":\\\"<text>\\\"}' [targetId]"
-    run POST "page/do$(query "$(arg 1)")" '{"fill":'"$(body "$(arg 0)")"',"fast":'"$fast"'}'
+    np=""; [[ -z "$no_paste" ]] || np=',"noPaste":true'
+    run POST "page/do$(query "$(arg 1)")" '{"fill":'"$(body "$(arg 0)")"',"fast":'"$fast"''"$np"'}'
     ;;
   do)
     [[ -n "$(arg 0)" ]] || fail INPUT_INVALID "usage: browser-control-daemon do [--fast] '<json array of steps>' [targetId]"
     input='{"steps":'"$(body "$(arg 0)")"
     [[ "$fast" != true ]] || input+=',"fast":true'
+    [[ -z "$no_paste" ]] || input+=',"noPaste":true'
     run POST "page/do$(query "$(arg 1)")" "$input}"
     ;;
   shot)
@@ -749,6 +771,21 @@ case "$cmd" in
     if [[ ${#where_list[@]} -gt 0 ]]; then input+=',"where":'"$(kv_json_obj "${where_list[@]}")"; fi
     run POST "page/flow$(query "")" "$input}"
     ;;
+  recipe)
+    sub="$(arg 0)"; [[ -n "$sub" ]] || sub="list"
+    input='{"sub":'"$(json_str "$sub")"
+    [[ -z "$(arg 1)" ]] || input+=',"name":'"$(json_str "$(arg 1)")"
+    if [[ "$sub" == "save" ]]; then
+      [[ -n "$(arg 2)" ]] || fail INPUT_INVALID "usage: browser-control-daemon recipe save <name> '<steps-json>' [--param k=v] [targetId]"
+      input+=',"steps":'"$(body "$(arg 2)")"
+    fi
+    [[ -z "$site" ]] || input+=',"site":'"$(json_str "$site")"
+    [[ "$allow_changed" != true ]] || input+=',"allowChanged":true'
+    [[ "$fast" != true ]] || input+=',"fast":true'
+    if [[ ${#params_list[@]} -gt 0 ]]; then input+=',"params":'"$(kv_json_obj "${params_list[@]}")"; fi
+    if [[ "$sub" == "save" ]]; then tid="$(arg 3)"; else tid="$(arg 2)"; fi
+    run POST "page/recipe$(query "$tid")" "$input}"
+    ;;
   script)
     [[ ${#args[@]} -ge 1 ]] || fail INPUT_INVALID "usage: browser-control-daemon script [--fast] '<js>' [--timeout <ms>] [--out <path>] [targetId]"
     code="$(body "$(arg 0)")"
@@ -759,6 +796,24 @@ case "$cmd" in
     run POST "page/script$(query "$(arg 1)")" "$input}"
     ;;
   verdict | health) run POST "page/$cmd$(query "$(arg 0)")" '{}' ;;
+  pace)
+    sub="$(arg 0)"; [[ -n "$sub" ]] || sub="status"
+    input='{"sub":'"$(json_str "$sub")"
+    [[ -z "$(arg 1)" ]] || input+=',"site":'"$(json_str "$(arg 1)")"
+    if [[ "$sub" == careful && -n "$(arg 2)" ]]; then input+=',"hours":'"$(json_str "$(arg 2)")"
+    elif [[ "$sub" == request-fast && ${#args[@]} -ge 3 ]]; then input+=',"reason":'"$(json_str "${args[*]:2}")"; fi
+    run POST "page/pace$(query "")" "$input}"
+    ;;
+  timing)
+    tq=""
+    if [[ -n "$last" ]]; then
+      [[ "$last" =~ ^[0-9]+$ ]] && (( 10#$last > 0 )) || fail INPUT_INVALID "--last takes a whole number above 0, e.g. --last 50"
+      tq+="&last=$((10#$last))"
+    fi
+    [[ -z "$site" ]] || tq+="&site=$(urlencode "$site")"
+    [[ -z "$json_out" ]] || tq+="&json=1"
+    run GET "timing${tq:+?${tq#&}}"
+    ;;
   call)
     [[ -n "$(arg 0)" ]] || fail INPUT_INVALID "usage: browser-control-daemon call <operation> ['<json>']"
     run POST "call/$(arg 0)" "$(arg 1)"

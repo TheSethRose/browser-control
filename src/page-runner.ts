@@ -6,6 +6,7 @@
  * DevTools inspection (`styles`, `issues`, `perf`), site notes, saved GET flows, and `script`.
  */
 import type { InvokeResult } from "@agent-software/core";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
@@ -16,7 +17,7 @@ import {
   isExtensionOnlyOrder,
   runWithFallbackNotice,
 } from "./backends/router";
-import { extensionFrameTarget, extensionTabOf, getRegisteredExtensionBackend, getRegisteredExtensionBcCall, parseExtensionTargetId, sessionKeyOf, type BcCallFn } from "./backends/extension";
+import { EXTENSION_ORIGIN, extensionFrameTarget, extensionTabOf, getRegisteredExtensionBackend, getRegisteredExtensionBcCall, parseExtensionTargetId, sessionKeyOf, type BcCallFn } from "./backends/extension";
 import {
   SHORT_PAGE_CHARS,
   buildChallengeProbeExpression,
@@ -47,6 +48,7 @@ import {
 } from "./flows";
 import { drawMarksOnImage, type MarkBox } from "./marks";
 import {
+  CAREFUL_PAGINATION_WINDOW_MS,
   DEFAULT_VIEWPORT,
   PAGINATION_WINDOW_MS,
   isNaturalEnabled,
@@ -63,8 +65,33 @@ import {
   type Point2D,
   type Viewport,
 } from "./natural";
-import { appendNote, approveNote, getNote, listNotes, noteHeaderForUrl, removeNote, setNote } from "./notes";
+import { appendNote, approveNote, getNote, listNotes, normalizeSite, noteHeaderForUrl, removeNote, setNote } from "./notes";
 import { recognizeText, type Recognizer } from "./ocr";
+import {
+  carefulInfo,
+  carefulLine,
+  effectiveLevel,
+  hasCarefulHost,
+  loadPacing,
+  recordWall,
+  runPaceCommand,
+  updatePacing,
+  type PaceLevel,
+} from "./pacing";
+import {
+  buildRecipe,
+  fillRecipeSteps,
+  listRecipes,
+  loadRecipeFile,
+  matchRecipe,
+  normalizeRecipePath,
+  parseControls,
+  recipeOfferLine,
+  recipesForSite,
+  removeRecipeFile,
+  saveRecipeFile,
+  type RecipePage,
+} from "./recipes";
 import {
   KEYS,
   PAGE_HELPERS_SOURCE,
@@ -78,7 +105,8 @@ import {
   type Locator,
 } from "./page-helpers";
 import { createPictureTracker, imageWidth, resizeImage } from "./picture";
-import { classifyFieldKind, planTyping, type CharKeySpec, type FieldKind } from "./typing";
+import { classifyFieldKind, planTyping, shouldPaste, type CharKeySpec, type FieldKind } from "./typing";
+import { noteTimingNatural, noteTimingSite, timed } from "./timing";
 import { didYouMean, withRemedy, wrapUntrusted } from "./safety";
 import { formatCaptchaReport, type CaptchaStatus } from "./captcha";
 import { createScriptRunner, writeOutputFile } from "./script";
@@ -106,7 +134,7 @@ const DIALOG_HINT = "the page stopped responding; a JavaScript dialog is probabl
 const PAGE_ACTIONS = [
   "snap", "text", "form", "query", "read-urls", "ocr", "shot", "click", "hover", "type", "select",
   "upload", "drag", "wait", "key", "fill", "do", "value", "nav", "verdict", "health",
-  "styles", "issues", "perf", "dialog", "emulate", "handoff", "notes", "flow", "script", "solve_captcha",
+  "styles", "issues", "perf", "dialog", "emulate", "handoff", "notes", "flow", "recipe", "script", "solve_captcha", "pace",
 ] as const;
 
 const DEFAULT_HANDOFF_TIMEOUT_MS = 10 * 60 * 1000;
@@ -305,6 +333,7 @@ export function createPageHelperHandler(
   options: {
     notesDir?: string;
     flowsDir?: string;
+    recipesDir?: string;
     sessionId?: string;
     sleep?: (ms: number) => Promise<void>;
     rng?: () => number;
@@ -315,20 +344,38 @@ export function createPageHelperHandler(
     /** Qualify a short extension tab id with its browser; defaults to the registered extension backend. */
     extensionResolveKey?: (targetId: string) => string | undefined;
     challengeWaitMaxMs?: number;
+    /** Per-site pacing state file; the daemon passes `pacing.json`. Without it every site is natural. */
+    pacingFile?: string;
   } = {},
 ) {
   const daemonSessionId = options.sessionId ?? randomUUID().slice(0, 12);
-  const pause = options.sleep ?? sleep;
+  const basePause = options.sleep ?? sleep;
+  /** Deliberate pauses count as pause time unless an outer timed section (typing, a page wait) owns them. */
+  const pause = (ms: number): Promise<void> => timed("pause", () => basePause(ms) as Promise<void>);
+  /** Last host seen per tab, so the timing log can name a command's site without asking the browser. */
+  const siteByTab = new Map<string, string>();
+  const rememberSite = (tab: string | undefined, url: string): void => {
+    const host = hostOf(url);
+    if (host === "") return;
+    siteByTab.set(tabKeyOf(tab), host);
+    noteTimingSite(host);
+    const pace = paceStore.getStore();
+    if (pace) pace.lastHost = host;
+  };
   const rng = options.rng ?? Math.random;
   /** Natural typing speed for this daemon session, drawn once (0.85-1.15) on the first use. */
   let typingSpeed: number | undefined;
   const typingSpeedFactor = (): number => (typingSpeed ??= 0.85 + rng() * 0.3);
   const now = options.now ?? (() => Date.now());
+  /** The running command's site pacing; a careful site forces natural pacing whatever the call or switch says. */
+  const paceStore = new AsyncLocalStorage<{ host: string; level: PaceLevel; lastHost?: string }>();
+  const careful = (): boolean => paceStore.getStore()?.level === "careful";
   /** `_natural` is the wrapper caller's resolved on/off switch, so status and dispatch agree. */
   const isNatural = (input: Json): boolean =>
-    input["fast"] !== true && typeof input["_natural"] === "boolean"
+    careful() ||
+    (input["fast"] !== true && typeof input["_natural"] === "boolean"
       ? (input["_natural"] as boolean)
-      : isNaturalEnabled(input, { defaultEnabled: options.naturalDefault });
+      : isNaturalEnabled(input, { defaultEnabled: options.naturalDefault }));
   /** Per-tab pointer state keyed by resolved top-level target id (without frame suffix). */
   const motionByTab = new Map<string, { pointer?: Point2D; viewport?: Viewport }>();
   let implicitCdpTarget: string | undefined;
@@ -427,8 +474,8 @@ export function createPageHelperHandler(
     const prev = lastNavByTab.get(tabKeyOf(targetId));
     if (!prev || prev.host !== hostOf(url)) return;
     const gapMs = now() - prev.at;
-    if (gapMs > PAGINATION_WINDOW_MS) return;
-    const left = prev.at + planPaginationGap(rng) - now();
+    if (gapMs > (careful() ? CAREFUL_PAGINATION_WINDOW_MS : PAGINATION_WINDOW_MS)) return;
+    const left = prev.at + planPaginationGap(rng, careful()) - now();
     if (left > 0) await pause(left);
   }
 
@@ -884,7 +931,7 @@ export function createPageHelperHandler(
     const start = now();
     let prev: PointDetail | undefined;
     for (let i = 0; i < 20 && now() - start < SCROLL_SETTLE_MS; i++) {
-      if (prev) await pause(50);
+      if (prev) await timed("wait", () => pause(50));
       const res = await evalHelper({ kind: "bc", method: "point", args: [ref, { noScroll: true, detail: true }] }, targetId, 2_000);
       const next = res.ok ? parsePointDetail(valueOf(res)) : undefined;
       if (!next) break;
@@ -1222,7 +1269,11 @@ export function createPageHelperHandler(
     return sendKeyStroke(down, { type: "keyUp", ...base }, targetId, { kind: "key", label: `key ${name} still down` }, holdMs);
   }
 
-  async function dispatchText(
+  function dispatchText(...args: Parameters<typeof sendText>): Promise<InvokeResult> {
+    return timed("type", () => sendText(...args));
+  }
+
+  async function sendText(
     text: string,
     mode: "human" | "fast" | "keys",
     targetId?: string,
@@ -1327,32 +1378,48 @@ export function createPageHelperHandler(
     return cdp("Input.dispatchKeyEvent", { type, key, code, windowsVirtualKeyCode, ...extra }, targetId, timeoutMs);
   }
 
-  /** Typo policy from the focused field's live type and flags (attach-free read); any doubt means none. */
-  async function fieldKindOf(text: string, targetId?: string): Promise<FieldKind> {
+  /**
+   * How natural typing sends `text`: typo policy from the focused field's live type and flags (attach-free read;
+   * any doubt means none), and long text pastes unless the field is secure or unreadable (see shouldPaste).
+   */
+  async function typingPlanOf(
+    text: string,
+    mode: "human" | "fast" | "keys",
+    input: Json,
+    targetId?: string,
+  ): Promise<{ mode: "human" | "fast" | "keys"; fieldKind?: FieldKind; note: string }> {
+    if (mode !== "human") return { mode, note: "" };
     const probe = await evalHelper({ kind: "bc", method: "typingField" }, targetId, 2_000, true);
     let f: { type?: unknown; flags?: unknown; hint?: unknown } = {};
     try {
       f = (probe.ok && JSON.parse(valueOf(probe))) || {};
     } catch {}
-    if (typeof f.type !== "string" || !Array.isArray(f.flags)) return "none";
-    if (/^(number|password)$/.test(f.type) || f.flags.some((x) => /^(secure|trap|payment|cc)$/.test(String(x)))) return "none";
-    if (/^(email|tel|url|date|time|datetime-local|month|week)$/.test(f.type)) return "structured";
-    return classifyFieldKind(text, String(f.hint ?? ""));
+    const readable = typeof f.type === "string" && Array.isArray(f.flags);
+    const secure = !readable || f.type === "password" || (f.flags as unknown[]).some((x) => /^(secure|trap|payment|cc)$/.test(String(x)));
+    const chars = Array.from(text).length;
+    if (shouldPaste({ chars, natural: true, secure, keys: input["keys"] === true, noPaste: input["noPaste"] === true, careful: careful() })) {
+      return { mode: "fast", note: `\n# pasted ${chars} chars (long text)` };
+    }
+    if (!readable || secure || f.type === "number") return { mode, fieldKind: "none", note: "" };
+    if (/^(email|tel|url|date|time|datetime-local|month|week)$/.test(f.type as string)) return { mode, fieldKind: "structured", note: "" };
+    return { mode, fieldKind: classifyFieldKind(text, String(f.hint ?? "")), note: "" };
   }
 
   async function waitParsed(targetId?: string): Promise<void> {
-    for (let i = 0; i < 40; i++) {
-      const ready = await readProperty("readyState", targetId, { timeoutMs: 2_000 });
-      if (ready.ok && valueOf(ready) !== "loading") return;
-      await sleep(125);
-    }
+    await timed("wait", async () => {
+      for (let i = 0; i < 40; i++) {
+        const ready = await readProperty("readyState", targetId, { timeoutMs: 2_000 });
+        if (ready.ok && valueOf(ready) !== "loading") return;
+        await sleep(125);
+      }
+    });
   }
 
   async function changes(before: string | undefined, targetId?: string): Promise<string> {
     const call: HelperCall = {
       steps: [{ kind: "bc", method: "settle" }, { kind: "bc", method: "diff", args: [{ from: before ?? "" }] }],
     };
-    let res = await evalHelper(call, targetId, 8_000);
+    let res = await timed("wait", () => evalHelper(call, targetId, 8_000));
     // A dialog makes every read wait out its timeout, so report it instead of retrying on a blocked page.
     if (!res.ok && dialogBlockedBy(res)) return `# ${dialogBlockedBy(res)}`;
     if (!res.ok) {
@@ -1614,6 +1681,7 @@ export function createPageHelperHandler(
             text: arg[1],
             ...(arg[2] === "fast" ? { fast: true } : {}),
             ...(arg[2] === "keys" || arg[2] === true ? { keys: true } : {}),
+            ...(arg[2] === "no-paste" ? { noPaste: true } : {}),
           },
           label: `type ${js(arg[0])}`,
         });
@@ -1916,7 +1984,7 @@ export function createPageHelperHandler(
         const text = input["text"];
         const natural = isNatural(input);
         const mode: "human" | "fast" | "keys" =
-          input["fast"] === true ? "fast" : input["keys"] === true ? "keys" : natural ? "human" : "fast";
+          input["fast"] === true && !careful() ? "fast" : input["keys"] === true ? "keys" : natural ? "human" : "fast";
         if (input["focused"] === true) {
           const g = await evalHelper({ kind: "bc", method: "guardFocused" }, targetId);
           if (!g.ok) return g;
@@ -1976,8 +2044,8 @@ export function createPageHelperHandler(
             if (editorRef) {
               await evalHelper({ kind: "bc", method: "focusForType", args: [editorRef] }, fieldTarget);
             }
-            const cellKind = mode === "human" ? await fieldKindOf(text, fieldTarget) : undefined;
-            const sent = await dispatchText(text, mode, targetId, { fieldKind: cellKind });
+            const cellPlan = await typingPlanOf(text, mode, input, fieldTarget);
+            const sent = await dispatchText(text, cellPlan.mode, targetId, { fieldKind: cellPlan.fieldKind });
             if (!sent.ok) return inputFailed(sent, `type ${name}`);
             const committed = await pressKey("Enter", targetId, natural ? planKeyHold(rng) : 0);
             if (!committed.ok) return inputFailed(committed, `type ${name}`);
@@ -1990,7 +2058,7 @@ export function createPageHelperHandler(
                 return failure("EXECUTION_FAILED", `REJECTED: grid cell ${name} rejected "${text}": ${after.error}`);
               }
               return withChanges(
-                `${healPrefix}~ gridcell ${name}: "${after.after}" (was "${after.before}")`,
+                `${healPrefix}~ gridcell ${name}: "${after.after}" (was "${after.before}")${cellPlan.note}`,
                 before?.ok ? valueOf(before) : undefined,
                 quiet,
                 targetId,
@@ -2017,11 +2085,11 @@ export function createPageHelperHandler(
             return failure("EXECUTION_FAILED", `type ${name}: not_delivered (the click did not focus it; try snap again)`);
           }
         }
-        const typeKind = mode === "human" ? await fieldKindOf(text, fieldTarget) : undefined;
-        const sent = await dispatchText(text, mode, targetId, { fieldKind: typeKind });
+        const plan = await typingPlanOf(text, mode, input, fieldTarget);
+        const sent = await dispatchText(text, plan.mode, targetId, { fieldKind: plan.fieldKind });
         if (!sent.ok) return inputFailed(sent, `type ${name}`);
         if (loc.kind === "ax") {
-          return withChanges(`${healPrefix}type ${name}: delivered_unverified (accessibility ref, not read back)`, at.pt.before, quiet, targetId);
+          return withChanges(`${healPrefix}type ${name}: delivered_unverified (accessibility ref, not read back)${plan.note}`, at.pt.before, quiet, targetId);
         }
         const readback = await evalHelper({ kind: "bc", method: "value", args: [activeRef] }, fieldTarget);
         const got = readback.ok ? valueOf(readback) : "__unknown__";
@@ -2036,7 +2104,7 @@ export function createPageHelperHandler(
           : got === text
             ? `${healPrefix}type ${name}${retargetNote}: delivered (read back matches)`
             : `${healPrefix}type ${name}${retargetNote}: delivered_unverified (read back "${got.slice(0, 80)}"). Do not retype blindly; snap first.`;
-        return withChanges(msg, at.pt.before, quiet, targetId);
+        return withChanges(`${msg}${plan.note}`, at.pt.before, quiet, targetId);
       }
 
       case "select": {
@@ -2141,7 +2209,7 @@ export function createPageHelperHandler(
       }
 
       case "wait":
-        return runWait(input, targetId);
+        return timed("wait", () => runWait(input, targetId));
 
       case "key": {
         const keyName = typeof input["key"] === "string" ? input["key"] : "";
@@ -2282,6 +2350,101 @@ export function createPageHelperHandler(
       return failure("INPUT_VALIDATION_FAILED", `INPUT_INVALID: flow subcommand must be record, save, run, list, show, or rm`);
     } catch (err) {
       return failure("EXECUTION_FAILED", (err as Error).message);
+    }
+  }
+
+  /**
+   * The page's whole control set, read attach-free in one bc call. `within: "body"` keeps this read out of
+   * snap's diff baseline, and `full` skips folding and the size budget, so every control is listed.
+   */
+  async function readRecipePage(targetId?: string): Promise<RecipePage | InvokeResult> {
+    const res = await evalHelper(
+      { steps: [{ kind: "href" }, { kind: "bc", method: "snapshot", args: [{ within: "body", full: true }] }], join: "\n" },
+      targetId,
+      8_000,
+    );
+    if (!res.ok) return res;
+    const [href = "", ...rest] = valueOf(res).split("\n");
+    return { site: normalizeSite(href), path: normalizeRecipePath(new URL(href).pathname), controls: parseControls(rest.join("\n")) };
+  }
+
+  /** One `# recipe:` line per saved recipe that exactly matches this page; "" when the site has none. */
+  async function recipeOffers(targetId: string | undefined, url: string): Promise<string> {
+    try {
+      const saved = await recipesForSite(normalizeSite(url), options.recipesDir);
+      if (saved.length === 0) return "";
+      const page = await readRecipePage(targetId);
+      if ("ok" in page) return "";
+      const lines = saved.filter((r) => matchRecipe(r, page).exact).map(recipeOfferLine);
+      return lines.length ? `\n${lines.join("\n")}` : "";
+    } catch {
+      return "";
+    }
+  }
+
+  async function handleRecipe(input: Json, targetId?: string): Promise<InvokeResult> {
+    const sub = String(input["sub"] ?? "list").toLowerCase();
+    const name = typeof input["name"] === "string" ? input["name"].trim() : "";
+    const params = (input["params"] && typeof input["params"] === "object" ? input["params"] : {}) as Record<string, string>;
+    const fail = (err: unknown) => {
+      const msg = (err as Error).message;
+      return failure(msg.startsWith("INPUT_INVALID") ? "INPUT_VALIDATION_FAILED" : "EXECUTION_FAILED", msg);
+    };
+    try {
+      let site = typeof input["site"] === "string" && input["site"].trim() !== "" ? normalizeSite(input["site"]) : "";
+      if (sub === "list" || sub === "show" || sub === "rm" || sub === "delete") {
+        if (!site) {
+          const host = await readProperty("host", targetId, { isolated: true });
+          if (host.ok && valueOf(host)) site = normalizeSite(valueOf(host));
+        }
+        if (sub === "list") return success(await listRecipes(site || undefined, options.recipesDir));
+        if (!site) return failure("INPUT_VALIDATION_FAILED", "INPUT_INVALID: pass --site or select a tab");
+        if (!name) return failure("INPUT_VALIDATION_FAILED", `INPUT_INVALID: recipe ${sub} needs a name`);
+        if (sub === "show") return success(JSON.stringify(await loadRecipeFile(name, site, options.recipesDir), null, 2));
+        return success(await removeRecipeFile(name, site, options.recipesDir));
+      }
+      if (sub !== "save" && sub !== "run") {
+        return failure("INPUT_VALIDATION_FAILED", "INPUT_INVALID: recipe subcommand must be save, run, list, show, or rm");
+      }
+      if (!name) return failure("INPUT_VALIDATION_FAILED", `INPUT_INVALID: recipe ${sub} needs a name`);
+      const page = await readRecipePage(targetId);
+      if ("ok" in page) return page;
+      if (sub === "save") {
+        const parsed = parseSteps({ steps: input["steps"] });
+        if (typeof parsed === "string") return failure("INPUT_VALIDATION_FAILED", `INPUT_INVALID: ${parsed}`);
+        if (parsed.length === 0) return failure("INPUT_VALIDATION_FAILED", "INPUT_INVALID: no steps given");
+        const recipe = buildRecipe(name, page, input["steps"] as unknown[], params);
+        const file = await saveRecipeFile(recipe, options.recipesDir);
+        return success(
+          `saved recipe ${recipe.name} (${recipe.site}${recipe.path}): ${recipe.steps.length} step(s), ${recipe.controls.length} control(s)\n` +
+            `params: ${recipe.params.map((p) => p.name).join(", ") || "(none)"}\nfile: ${file}`,
+        );
+      }
+      const recipe = await loadRecipeFile(name, page.site, options.recipesDir);
+      const match = matchRecipe(recipe, page);
+      if (!match.exact && !(match.usable && input["allowChanged"] === true)) {
+        const hint = match.usable ? "; pass --allow-changed to run it anyway" : "";
+        return failure("EXECUTION_FAILED", `RECIPE_MISMATCH: ${recipe.name} does not match this page exactly: ${match.diffs.join("; ")}${hint}. Nothing was run.`);
+      }
+      const steps = fillRecipeSteps(recipe, params);
+      const res = await handlePage(
+        "do",
+        {
+          steps,
+          ...(input["fast"] === true ? { fast: true } : {}),
+          ...(input["_natural"] !== undefined ? { _natural: input["_natural"] } : {}),
+          ...(input["quiet"] === true ? { quiet: true } : {}),
+        },
+        targetId,
+      );
+      if (!res.ok) return failure(res.error.code, `RECIPE_STOPPED: recipe ${recipe.name}; no retry was made.\n${res.error.message}`);
+      recipe.runs += 1;
+      recipe.lastRunAt = new Date().toISOString();
+      await saveRecipeFile(recipe, options.recipesDir).catch(() => {});
+      const head = `# recipe ${recipe.name}: ${match.exact ? "exact match" : "changed page (--allow-changed)"}, ${steps.length} step(s)`;
+      return success(`${head}\n${valueOf(res)}`);
+    } catch (err) {
+      return fail(err);
     }
   }
 
@@ -2447,7 +2610,7 @@ export function createPageHelperHandler(
     if (wantReset) {
       const first = await cdp("Emulation.clearDeviceMetricsOverride", {}, targetId);
       if (!first.ok) return first;
-      await pause(100);
+      await timed("wait", () => pause(100));
       const second = await cdp("Emulation.clearDeviceMetricsOverride", {}, targetId);
       if (!second.ok) return second;
       const touchOff = await cdp("Emulation.setTouchEmulationEnabled", { enabled: false }, targetId);
@@ -2882,7 +3045,7 @@ export function createPageHelperHandler(
       const last = rem - reserve <= CHALLENGE_POLL_MS;
       const step = Math.min(CHALLENGE_POLL_MS, rem - reserve);
       if (step <= 0) break;
-      await pause(step);
+      await timed("wait", () => pause(step));
       waitedMs += step;
       if (deadline - Date.now() <= 0) break;
       const next = await readChallengeProbe(targetId, { reprobe: true, deadline, strict, forceFull: opts.forceFull });
@@ -2944,7 +3107,55 @@ export function createPageHelperHandler(
     const { extensionTarget, cdpTarget } = resolved;
     if (rawTargetId === undefined) implicitCdpTarget = cdpTarget;
     const targetId = rawTargetId ?? extensionTarget;
+    const file = options.pacingFile;
+    // A nested command (nav --snap, recipe run) runs inside its caller's pacing.
+    if (!file || action === "pace" || paceStore.getStore()) return runPageAction(action, input, rawTargetId, resolved, targetId);
+    const state = loadPacing(file);
+    let host = action === "nav" ? hostOf(String(input["url"] ?? "")) : (siteByTab.get(tabKeyOf(targetId)) ?? "");
+    if (host === "" && action !== "nav" && hasCarefulHost(state, now())) {
+      const read = await readProperty("host", targetId, { isolated: true, timeoutMs: 1_500 });
+      if (read.ok) host = valueOf(read).toLowerCase();
+    }
+    const level = effectiveLevel(state, host, now());
+    const fastIgnored = level === "careful" && input["fast"] === true;
+    const paced: Json =
+      level === "fast" && input["natural"] !== true ? { ...input, fast: true } : fastIgnored ? { ...input, fast: undefined } : input;
+    const ctx: { host: string; level: PaceLevel; lastHost?: string } = { host, level };
+    const res = await paceStore.run(ctx, () => runPageAction(action, paced, rawTargetId, resolved, targetId));
+    return withPacing(res, ctx.lastHost || host, fastIgnored, file, targetId);
+  }
+
+  /** Remember a captcha or rate-limit wall this result reports, then add the `# careful:` line on a careful host. */
+  async function withPacing(res: InvokeResult, knownHost: string, fastIgnored: boolean, file: string, targetId?: string): Promise<InvokeResult> {
+    const out = res.ok ? valueOf(res) : res.error.message;
+    const wall = /^# WALL: (captcha|rate-limit)\b/m.exec(out)?.[1] ?? (/^CHALLENGE: \S+ interactive challenge/m.test(out) ? "captcha" : undefined);
+    let host = knownHost;
+    if (host === "" && wall) {
+      const read = await readProperty("host", targetId, { isolated: true, timeoutMs: 1_500 });
+      if (read.ok) host = valueOf(read).toLowerCase();
+    }
+    if (host === "") return res;
+    let state = loadPacing(file);
+    if (wall && recordWall(state, host, wall, now()).recorded) {
+      try {
+        state = updatePacing(file, (s) => recordWall(s, host, wall, now()).state, now());
+      } catch {}
+    }
+    const info = carefulInfo(state, host, now());
+    return info ? withFallback(res, carefulLine(host, info, fastIgnored)) : res;
+  }
+
+  async function runPageAction(
+    action: string,
+    input: Json,
+    rawTargetId: string | undefined,
+    resolved: Awaited<ReturnType<typeof resolveTargetBackend>>,
+    targetId: string | undefined,
+  ): Promise<InvokeResult> {
+    const { cdpTarget } = resolved;
     const quiet = input["quiet"] === true;
+    noteTimingNatural(isNatural(input));
+    noteTimingSite(siteByTab.get(tabKeyOf(targetId)) ?? "");
 
     switch (action) {
       case "snap": {
@@ -2993,6 +3204,7 @@ export function createPageHelperHandler(
         // Attach per-site agent notes if present for the page's origin.
         const urlMatch = /^# .* \| (https?:\/\/[^\s]+)/.exec(out);
         if (urlMatch?.[1]) {
+          rememberSite(targetId, urlMatch[1]);
           const header = await noteHeaderForUrl(urlMatch[1], daemonSessionId, options.notesDir);
           if (header) out = `${header}\n${out}`;
         }
@@ -3004,13 +3216,18 @@ export function createPageHelperHandler(
           const ax = await snapAx(undefined, targetId);
           if (ax.ok && valueOf(ax).includes("\n- ")) out += `\n# No controls found in the DOM.\n${valueOf(ax)}`;
         }
+        if (!challengePrefix && !find && !within && urlMatch?.[1]) out += await recipeOffers(targetId, urlMatch[1]);
         if (challengePrefix) out = `${challengePrefix}\n${out}`;
         return maybeSaveOut(challengeMeta ? { ok: true, data: { value: out, challenge: challengeMeta } } : success(out), input);
       }
 
       case "form": {
         const opts: Json = typeof input["within"] === "string" && input["within"] !== "" ? { within: input["within"] } : {};
-        return maybeSaveOut(await evalHelper({ kind: "bc", method: "form", args: [opts] }, targetId), input);
+        const res = await evalHelper({ kind: "bc", method: "form", args: [opts] }, targetId);
+        if (!res.ok || opts["within"]) return maybeSaveOut(res, input);
+        const host = await readProperty("host", targetId, { isolated: true });
+        const offers = host.ok && valueOf(host) ? await recipeOffers(targetId, valueOf(host)) : "";
+        return maybeSaveOut(offers ? success(`${valueOf(res)}${offers}`) : res, input);
       }
 
       case "query": {
@@ -3024,9 +3241,13 @@ export function createPageHelperHandler(
       }
 
       case "read-urls": {
+        const urls = Array.isArray(input["urls"]) ? input["urls"].map(String) : [];
+        const state = options.pacingFile ? loadPacing(options.pacingFile) : undefined;
+        // One careful host among the tab and the URLs reads them one at a time.
+        const slow = careful() || (state !== undefined && urls.some((u) => carefulInfo(state, hostOf(u), now()) !== undefined));
         const opts: Json = {
           urls: input["urls"],
-          ...(Number(input["concurrency"]) > 0 ? { concurrency: Number(input["concurrency"]) } : {}),
+          ...(slow ? { concurrency: 1 } : Number(input["concurrency"]) > 0 ? { concurrency: Number(input["concurrency"]) } : {}),
           ...(Number(input["timeoutMs"]) > 0 ? { timeoutMs: Number(input["timeoutMs"]) } : {}),
           ...(Number(input["maxChars"]) > 0 ? { maxChars: Number(input["maxChars"]) } : {}),
         };
@@ -3109,6 +3330,7 @@ export function createPageHelperHandler(
         const start = await evalHelper({ kind: "bc", method: "baseline" }, targetId);
         if (start && !start.ok) return start;
         const startUrl = start?.ok ? valueOf(start) : "";
+        rememberSite(targetId, startUrl);
         let prevUrl = startUrl;
         const out: string[] = [];
         let stopped: string | undefined;
@@ -3177,6 +3399,7 @@ export function createPageHelperHandler(
           if (stopped) break;
           const stepInput: Json = {
             ...(input["fast"] === true ? { fast: true } : {}),
+            ...(input["noPaste"] === true ? { noPaste: true } : {}),
             ...(input["_natural"] !== undefined ? { _natural: input["_natural"] } : {}),
             ...step.input,
             quiet: true,
@@ -3199,7 +3422,7 @@ export function createPageHelperHandler(
           }
           const isLastStep = i === steps.length - 1;
           const settleStartedAt = now();
-          const state = await evalHelper(
+          const state = await timed("wait", () => evalHelper(
             {
               steps: [
                 { kind: "bc", method: "settle", discard: true },
@@ -3211,7 +3434,7 @@ export function createPageHelperHandler(
             },
             targetId,
             8_000,
-          );
+          ));
           let url = "";
           let wall = "";
           let rest: string[] = [];
@@ -3266,8 +3489,8 @@ export function createPageHelperHandler(
             if (stopped) break;
           }
           // Think pause before the next step: skip after `wait` (already idle) and on a fast step.
-          if (naturalPacing && !isLastStep && step.input["fast"] !== true && step.action !== "wait") {
-            const { want, sleepMs } = planThinkPauseDetail(rng, now() - settleStartedAt);
+          if (naturalPacing && !isLastStep && (step.input["fast"] !== true || careful()) && step.action !== "wait") {
+            const { want, sleepMs } = planThinkPauseDetail(rng, now() - settleStartedAt, careful());
             if (sleepMs > 0) await pause(sleepMs);
             pacingTrace?.push({ after: i + 1, planned: want, slept: sleepMs });
           }
@@ -3440,6 +3663,10 @@ export function createPageHelperHandler(
 
       case "nav": {
         const url = typeof input["url"] === "string" ? input["url"] : "";
+        // The extension's pages hold the user's approvals; no backend may open one for an agent.
+        if (url.trim().toLowerCase().startsWith(`${EXTENSION_ORIGIN}/`)) {
+          return failure("EXECUTION_FAILED", "REFUSED: Browser Control's own pages are for the user only.");
+        }
         const until = input["until"] === "load" ? "load" : "domcontentloaded";
         const sessionKey = sessionKeyOf(input["sessionKey"]);
         const forceNewTab = input["newTab"] === true && rawTargetId === undefined;
@@ -3454,7 +3681,7 @@ export function createPageHelperHandler(
         if (paced && !forceNewTab) await pacePagination(paceKey, url);
         // Stamp the clock at dispatch, so a slow load never eats into the pagination gap.
         const navAt = now();
-        const nav = await invoke("navigate", {
+        const nav = await timed("wait", () => invoke("navigate", {
           url,
           until,
           ...(navTarget ? { targetId: navTarget } : {}),
@@ -3462,7 +3689,7 @@ export function createPageHelperHandler(
           ...(input["keepOpen"] === true ? { keepOpen: true } : {}),
           ...(forceNewTab ? { newTab: true } : {}),
           ...(sessionKey ? { sessionKey } : {}),
-        });
+        }));
         if (!nav.ok) return nav;
         const data = nav.data as Json;
         const tab = typeof data["targetId"] === "string" ? (data["targetId"] as string) : targetId;
@@ -3475,7 +3702,7 @@ export function createPageHelperHandler(
         const lines = [JSON.stringify(data)];
         if (data["reused"] === true && tab) lines.push(`# reused this session's tab ${tab}; --new-tab opens another`);
         {
-          const state = await evalHelper(
+          const state = await timed("wait", () => evalHelper(
             {
               steps: [
                 { kind: "bc", method: "settle", discard: true },
@@ -3488,7 +3715,7 @@ export function createPageHelperHandler(
             },
             tab,
             8_000,
-          );
+          ));
           let final = "";
           let chars = 0;
           let wall = "";
@@ -3517,6 +3744,7 @@ export function createPageHelperHandler(
             }
             return state;
           }
+          rememberSite(tab, final || url);
           const challengeBackend = challengeBackendOf(tab);
           const challenge = await checkChallenge(tab, { wallHint: wall, knownUrl: final || url });
           if (challenge.status === "block") {
@@ -3596,6 +3824,15 @@ export function createPageHelperHandler(
 
       case "flow":
         return handleFlow(input, targetId);
+
+      case "recipe":
+        return handleRecipe(input, targetId);
+
+      case "pace": {
+        if (!options.pacingFile) return failure("EXECUTION_FAILED", "UNAVAILABLE: site pacing runs in the daemon only");
+        const reply = runPaceCommand(input, options.pacingFile, normalizeSite, now());
+        return reply.ok ? success(reply.text) : failure(reply.code, reply.message);
+      }
 
       case "script":
         return runScript(input, targetId);

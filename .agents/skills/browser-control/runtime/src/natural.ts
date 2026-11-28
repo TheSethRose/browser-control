@@ -615,19 +615,21 @@ export function planWheelScroll(deltaY: number, rng: () => number = Math.random)
  * stacks extra delay on top of its own latency. Callers skip the pause after a `wait` step, after
  * the last step, and on `--fast` or a `"fast": true` step.
  */
-export function planThinkPause(rng: () => number = Math.random, settledMs = 0): number {
-  return planThinkPauseDetail(rng, settledMs).sleepMs;
+export function planThinkPause(rng: () => number = Math.random, settledMs = 0, careful = false): number {
+  return planThinkPauseDetail(rng, settledMs, careful).sleepMs;
 }
 
 /**
- * The same plan, split into the pause it wanted (always 160–420 ms) and what it still has to sleep
- * after crediting the settle. Tests read `want` to prove each boundary was paced on plan.
+ * The same plan, split into the pause it wanted (160–420 ms, or 400–900 ms on a careful site) and what it
+ * still has to sleep after crediting the settle. Tests read `want` to prove each boundary was paced on plan.
  */
 export function planThinkPauseDetail(
   rng: () => number = Math.random,
   settledMs = 0,
+  careful = false,
 ): { want: number; sleepMs: number } {
-  const want = clamp(Math.round(triangular(rng, 160, 420)), 160, 420);
+  const [lo, hi] = careful ? [400, 900] : [160, 420];
+  const want = clamp(Math.round(triangular(rng, lo, hi)), lo, hi);
   const spent = Number.isFinite(settledMs) ? Math.max(0, Math.round(settledMs)) : 0;
   return { want, sleepMs: Math.max(0, want - spent) };
 }
@@ -645,13 +647,16 @@ export function planNavDwell(chars: number, rng: () => number = Math.random): nu
 
 /** Window in which a second same-host nav on a tab counts as pagination. */
 export const PAGINATION_WINDOW_MS = 4000;
+/** The careful window covers its whole 4–7 s gap. */
+export const CAREFUL_PAGINATION_WINDOW_MS = 7000;
 
 /**
  * Jittered minimum gap between paginated navs on one tab, measured from the previous nav.
- * 1.6–2.8 s.
+ * 1.6–2.8 s, or 4–7 s on a careful site.
  */
-export function planPaginationGap(rng: () => number = Math.random): number {
-  return clamp(Math.round(triangular(rng, 1600, 2800)), 1600, 2800);
+export function planPaginationGap(rng: () => number = Math.random, careful = false): number {
+  const [lo, hi] = careful ? [4000, 7000] : [1600, 2800];
+  return clamp(Math.round(triangular(rng, lo, hi)), lo, hi);
 }
 
 export interface TextScrollStepPlan {

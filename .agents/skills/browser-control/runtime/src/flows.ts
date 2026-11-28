@@ -9,7 +9,7 @@ import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const SECRET_KEY = /token|key|sig|session|password|passwd|secret|csrf|auth|otp|pin|cvv|cvc|card|cookie/i;
+export const SECRET_KEY = /token|key|sig|session|password|passwd|secret|csrf|auth|otp|pin|cvv|cvc|card|cookie/i;
 
 export type RecordedGet = {
   id: string;

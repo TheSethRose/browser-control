@@ -293,3 +293,39 @@ describe("wrapper v2 page commands", () => {
     }
   });
 });
+
+describe("wrapper timing and paste flags", () => {
+  test("timing reads the log with --last, --site and --json", async () => {
+    const plain = await call("timing");
+    expect(plain.method).toBe("GET");
+    expect(plain.path).toBe("/timing");
+    expect(plain.query).toBe("");
+    const req = await call("timing", "--last", "50", "--site", "a.test:8080", "--json");
+    expect(req.query).toBe("?last=50&site=a.test%3A8080&json=1");
+  });
+
+  test("pace sends its subcommand, site, hours and reason to the daemon", async () => {
+    const status = await call("pace");
+    expect(status.path).toBe("/page/pace");
+    expect(JSON.parse(status.body)).toEqual({ sub: "status" });
+    expect(JSON.parse((await call("pace", "careful", "a.test", "6")).body)).toEqual({ sub: "careful", site: "a.test", hours: "6" });
+    expect(JSON.parse((await call("pace", "request-fast", "a.test", "bulk", "export")).body)).toEqual({
+      sub: "request-fast",
+      site: "a.test",
+      reason: "bulk export",
+    });
+  });
+
+  test("timing rejects a bad --last, and --json stays timing-only", async () => {
+    expect((await bc("timing", "--last", "x")).stdout).toContain("INPUT_INVALID");
+    expect((await bc("snap", "--json")).stdout).toContain("INPUT_INVALID");
+  });
+
+  test("--no-paste rides on type, fill and do only", async () => {
+    expect(JSON.parse((await call("type", "--no-paste", "e2", "hi")).body)).toEqual({ ref: "e2", text: "hi", fast: false, keys: false, noPaste: true });
+    expect(JSON.parse((await call("type", "e2", "hi")).body)).toEqual({ ref: "e2", text: "hi", fast: false, keys: false });
+    expect(JSON.parse((await call("fill", "--no-paste", '{"A":"b"}')).body)).toEqual({ fill: { A: "b" }, fast: false, noPaste: true });
+    expect(JSON.parse((await call("do", "--no-paste", "[]")).body)).toEqual({ steps: [], noPaste: true });
+    expect((await bc("click", "--no-paste", "e1")).stdout).toContain("INPUT_INVALID");
+  });
+});
