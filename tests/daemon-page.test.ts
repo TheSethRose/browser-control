@@ -652,3 +652,67 @@ describe("picture pages and daemon script flags", () => {
     }
   });
 });
+
+describe("long text paste and the timing accumulator", () => {
+  const live = (type: string, flags = "") => `{"type":"${type}","flags":[${flags}]}`;
+  const longText = "a".repeat(250);
+  const typeLong = async (field: string, extra: Record<string, unknown> = {}, body = longText) => {
+    const m = makeFakeInvoker({ field, readback: body });
+    const handle = createPageHelperHandler(m.invoke, undefined, undefined, { sleep: async () => {}, rng: () => 0.5 });
+    const res = await handle("type", { _natural: true, ref: "e2", text: body, quiet: true, ...extra });
+    const inserts = m.calls.filter((c) => c.input["method"] === "Input.insertText");
+    const keys = m.calls.filter((c) => c.input["method"] === "Input.dispatchKeyEvent");
+    return { out: text(res), inserts, keys };
+  };
+
+  test("natural type pastes 200+ characters into a plain field: insert, then one real final key", async () => {
+    const r = await typeLong(live("text"));
+    expect(r.out).toContain("delivered (read back matches)");
+    expect(r.out).toContain("# pasted 250 chars (long text)");
+    expect(r.inserts).toHaveLength(1);
+    expect((r.inserts[0]!.input["params"] as Record<string, unknown>)["text"]).toBe("a".repeat(249));
+    expect(r.keys).toHaveLength(2);
+  });
+
+  test("never pastes secure, unreadable, --keys, or --no-paste; short text types as before", async () => {
+    for (const [field, extra] of [
+      [live("password"), {}],
+      [live("text", '"secure"'), {}],
+      ["", {}],
+      [live("text"), { noPaste: true }],
+      [live("text"), { keys: true }],
+    ] as const) {
+      const r = await typeLong(field, extra);
+      expect(r.out).not.toContain("# pasted");
+      expect(r.inserts).toHaveLength(0);
+    }
+    const short = await typeLong(live("text"), {}, "a".repeat(199));
+    expect(short.out).not.toContain("# pasted");
+    expect(short.inserts).toHaveLength(0);
+  });
+
+  test("a do step with no-paste types every character; the default step pastes", async () => {
+    for (const [step, pasted] of [[["e2", longText, "no-paste"], false], [["e2", longText], true]] as const) {
+      const m = makeFakeInvoker({ field: live("text"), readback: longText });
+      const handle = createPageHelperHandler(m.invoke, undefined, undefined, { sleep: async () => {}, rng: () => 0.5 });
+      const res = await handle("do", { _natural: true, steps: [{ type: step }], quiet: true });
+      expect(res.ok).toBe(true);
+      expect(text(res).includes("# pasted 250 chars (long text)")).toBe(pasted);
+      expect(m.calls.some((c) => c.input["method"] === "Input.insertText")).toBe(pasted);
+    }
+  });
+
+  test("the accumulator splits a command into pause, typing and page wait, and names the site", async () => {
+    const { newTimingAcc, runTimed } = await import("../src/timing");
+    const m = makeFakeInvoker({ field: live("text"), readback: "hello" });
+    const handle = createPageHelperHandler(m.invoke, undefined, undefined, { sleep: () => Bun.sleep(2), rng: () => 0.5 });
+    const acc = newTimingAcc();
+    const res = await runTimed(acc, () => handle("do", { _natural: true, steps: [{ type: ["e2", "hello"] }, { click: "e1" }] }));
+    expect(res.ok).toBe(true);
+    expect(acc.type).toBeGreaterThan(0);
+    expect(acc.pause).toBeGreaterThan(0);
+    expect(acc.wait).toBeGreaterThan(0);
+    expect(acc.site).toBe("a.test");
+    expect(acc.natural).toBe(true);
+  });
+});

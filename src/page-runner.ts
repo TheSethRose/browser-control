@@ -78,7 +78,8 @@ import {
   type Locator,
 } from "./page-helpers";
 import { createPictureTracker, imageWidth, resizeImage } from "./picture";
-import { classifyFieldKind, planTyping, type CharKeySpec, type FieldKind } from "./typing";
+import { classifyFieldKind, planTyping, shouldPaste, type CharKeySpec, type FieldKind } from "./typing";
+import { noteTimingNatural, noteTimingSite, timed } from "./timing";
 import { didYouMean, withRemedy, wrapUntrusted } from "./safety";
 import { formatCaptchaReport, type CaptchaStatus } from "./captcha";
 import { createScriptRunner, writeOutputFile } from "./script";
@@ -318,7 +319,17 @@ export function createPageHelperHandler(
   } = {},
 ) {
   const daemonSessionId = options.sessionId ?? randomUUID().slice(0, 12);
-  const pause = options.sleep ?? sleep;
+  const basePause = options.sleep ?? sleep;
+  /** Deliberate pauses count as pause time unless an outer timed section (typing, a page wait) owns them. */
+  const pause = (ms: number): Promise<void> => timed("pause", () => basePause(ms) as Promise<void>);
+  /** Last host seen per tab, so the timing log can name a command's site without asking the browser. */
+  const siteByTab = new Map<string, string>();
+  const rememberSite = (tab: string | undefined, url: string): void => {
+    const host = hostOf(url);
+    if (host === "") return;
+    siteByTab.set(tabKeyOf(tab), host);
+    noteTimingSite(host);
+  };
   const rng = options.rng ?? Math.random;
   /** Natural typing speed for this daemon session, drawn once (0.85-1.15) on the first use. */
   let typingSpeed: number | undefined;
@@ -884,7 +895,7 @@ export function createPageHelperHandler(
     const start = now();
     let prev: PointDetail | undefined;
     for (let i = 0; i < 20 && now() - start < SCROLL_SETTLE_MS; i++) {
-      if (prev) await pause(50);
+      if (prev) await timed("wait", () => pause(50));
       const res = await evalHelper({ kind: "bc", method: "point", args: [ref, { noScroll: true, detail: true }] }, targetId, 2_000);
       const next = res.ok ? parsePointDetail(valueOf(res)) : undefined;
       if (!next) break;
@@ -1222,7 +1233,11 @@ export function createPageHelperHandler(
     return sendKeyStroke(down, { type: "keyUp", ...base }, targetId, { kind: "key", label: `key ${name} still down` }, holdMs);
   }
 
-  async function dispatchText(
+  function dispatchText(...args: Parameters<typeof sendText>): Promise<InvokeResult> {
+    return timed("type", () => sendText(...args));
+  }
+
+  async function sendText(
     text: string,
     mode: "human" | "fast" | "keys",
     targetId?: string,
@@ -1327,32 +1342,48 @@ export function createPageHelperHandler(
     return cdp("Input.dispatchKeyEvent", { type, key, code, windowsVirtualKeyCode, ...extra }, targetId, timeoutMs);
   }
 
-  /** Typo policy from the focused field's live type and flags (attach-free read); any doubt means none. */
-  async function fieldKindOf(text: string, targetId?: string): Promise<FieldKind> {
+  /**
+   * How natural typing sends `text`: typo policy from the focused field's live type and flags (attach-free read;
+   * any doubt means none), and long text pastes unless the field is secure or unreadable (see shouldPaste).
+   */
+  async function typingPlanOf(
+    text: string,
+    mode: "human" | "fast" | "keys",
+    input: Json,
+    targetId?: string,
+  ): Promise<{ mode: "human" | "fast" | "keys"; fieldKind?: FieldKind; note: string }> {
+    if (mode !== "human") return { mode, note: "" };
     const probe = await evalHelper({ kind: "bc", method: "typingField" }, targetId, 2_000, true);
     let f: { type?: unknown; flags?: unknown; hint?: unknown } = {};
     try {
       f = (probe.ok && JSON.parse(valueOf(probe))) || {};
     } catch {}
-    if (typeof f.type !== "string" || !Array.isArray(f.flags)) return "none";
-    if (/^(number|password)$/.test(f.type) || f.flags.some((x) => /^(secure|trap|payment|cc)$/.test(String(x)))) return "none";
-    if (/^(email|tel|url|date|time|datetime-local|month|week)$/.test(f.type)) return "structured";
-    return classifyFieldKind(text, String(f.hint ?? ""));
+    const readable = typeof f.type === "string" && Array.isArray(f.flags);
+    const secure = !readable || f.type === "password" || (f.flags as unknown[]).some((x) => /^(secure|trap|payment|cc)$/.test(String(x)));
+    const chars = Array.from(text).length;
+    if (shouldPaste({ chars, natural: true, secure, keys: input["keys"] === true, noPaste: input["noPaste"] === true })) {
+      return { mode: "fast", note: `\n# pasted ${chars} chars (long text)` };
+    }
+    if (!readable || secure || f.type === "number") return { mode, fieldKind: "none", note: "" };
+    if (/^(email|tel|url|date|time|datetime-local|month|week)$/.test(f.type as string)) return { mode, fieldKind: "structured", note: "" };
+    return { mode, fieldKind: classifyFieldKind(text, String(f.hint ?? "")), note: "" };
   }
 
   async function waitParsed(targetId?: string): Promise<void> {
-    for (let i = 0; i < 40; i++) {
-      const ready = await readProperty("readyState", targetId, { timeoutMs: 2_000 });
-      if (ready.ok && valueOf(ready) !== "loading") return;
-      await sleep(125);
-    }
+    await timed("wait", async () => {
+      for (let i = 0; i < 40; i++) {
+        const ready = await readProperty("readyState", targetId, { timeoutMs: 2_000 });
+        if (ready.ok && valueOf(ready) !== "loading") return;
+        await sleep(125);
+      }
+    });
   }
 
   async function changes(before: string | undefined, targetId?: string): Promise<string> {
     const call: HelperCall = {
       steps: [{ kind: "bc", method: "settle" }, { kind: "bc", method: "diff", args: [{ from: before ?? "" }] }],
     };
-    let res = await evalHelper(call, targetId, 8_000);
+    let res = await timed("wait", () => evalHelper(call, targetId, 8_000));
     // A dialog makes every read wait out its timeout, so report it instead of retrying on a blocked page.
     if (!res.ok && dialogBlockedBy(res)) return `# ${dialogBlockedBy(res)}`;
     if (!res.ok) {
@@ -1614,6 +1645,7 @@ export function createPageHelperHandler(
             text: arg[1],
             ...(arg[2] === "fast" ? { fast: true } : {}),
             ...(arg[2] === "keys" || arg[2] === true ? { keys: true } : {}),
+            ...(arg[2] === "no-paste" ? { noPaste: true } : {}),
           },
           label: `type ${js(arg[0])}`,
         });
@@ -1976,8 +2008,8 @@ export function createPageHelperHandler(
             if (editorRef) {
               await evalHelper({ kind: "bc", method: "focusForType", args: [editorRef] }, fieldTarget);
             }
-            const cellKind = mode === "human" ? await fieldKindOf(text, fieldTarget) : undefined;
-            const sent = await dispatchText(text, mode, targetId, { fieldKind: cellKind });
+            const cellPlan = await typingPlanOf(text, mode, input, fieldTarget);
+            const sent = await dispatchText(text, cellPlan.mode, targetId, { fieldKind: cellPlan.fieldKind });
             if (!sent.ok) return inputFailed(sent, `type ${name}`);
             const committed = await pressKey("Enter", targetId, natural ? planKeyHold(rng) : 0);
             if (!committed.ok) return inputFailed(committed, `type ${name}`);
@@ -1990,7 +2022,7 @@ export function createPageHelperHandler(
                 return failure("EXECUTION_FAILED", `REJECTED: grid cell ${name} rejected "${text}": ${after.error}`);
               }
               return withChanges(
-                `${healPrefix}~ gridcell ${name}: "${after.after}" (was "${after.before}")`,
+                `${healPrefix}~ gridcell ${name}: "${after.after}" (was "${after.before}")${cellPlan.note}`,
                 before?.ok ? valueOf(before) : undefined,
                 quiet,
                 targetId,
@@ -2017,11 +2049,11 @@ export function createPageHelperHandler(
             return failure("EXECUTION_FAILED", `type ${name}: not_delivered (the click did not focus it; try snap again)`);
           }
         }
-        const typeKind = mode === "human" ? await fieldKindOf(text, fieldTarget) : undefined;
-        const sent = await dispatchText(text, mode, targetId, { fieldKind: typeKind });
+        const plan = await typingPlanOf(text, mode, input, fieldTarget);
+        const sent = await dispatchText(text, plan.mode, targetId, { fieldKind: plan.fieldKind });
         if (!sent.ok) return inputFailed(sent, `type ${name}`);
         if (loc.kind === "ax") {
-          return withChanges(`${healPrefix}type ${name}: delivered_unverified (accessibility ref, not read back)`, at.pt.before, quiet, targetId);
+          return withChanges(`${healPrefix}type ${name}: delivered_unverified (accessibility ref, not read back)${plan.note}`, at.pt.before, quiet, targetId);
         }
         const readback = await evalHelper({ kind: "bc", method: "value", args: [activeRef] }, fieldTarget);
         const got = readback.ok ? valueOf(readback) : "__unknown__";
@@ -2036,7 +2068,7 @@ export function createPageHelperHandler(
           : got === text
             ? `${healPrefix}type ${name}${retargetNote}: delivered (read back matches)`
             : `${healPrefix}type ${name}${retargetNote}: delivered_unverified (read back "${got.slice(0, 80)}"). Do not retype blindly; snap first.`;
-        return withChanges(msg, at.pt.before, quiet, targetId);
+        return withChanges(`${msg}${plan.note}`, at.pt.before, quiet, targetId);
       }
 
       case "select": {
@@ -2141,7 +2173,7 @@ export function createPageHelperHandler(
       }
 
       case "wait":
-        return runWait(input, targetId);
+        return timed("wait", () => runWait(input, targetId));
 
       case "key": {
         const keyName = typeof input["key"] === "string" ? input["key"] : "";
@@ -2447,7 +2479,7 @@ export function createPageHelperHandler(
     if (wantReset) {
       const first = await cdp("Emulation.clearDeviceMetricsOverride", {}, targetId);
       if (!first.ok) return first;
-      await pause(100);
+      await timed("wait", () => pause(100));
       const second = await cdp("Emulation.clearDeviceMetricsOverride", {}, targetId);
       if (!second.ok) return second;
       const touchOff = await cdp("Emulation.setTouchEmulationEnabled", { enabled: false }, targetId);
@@ -2882,7 +2914,7 @@ export function createPageHelperHandler(
       const last = rem - reserve <= CHALLENGE_POLL_MS;
       const step = Math.min(CHALLENGE_POLL_MS, rem - reserve);
       if (step <= 0) break;
-      await pause(step);
+      await timed("wait", () => pause(step));
       waitedMs += step;
       if (deadline - Date.now() <= 0) break;
       const next = await readChallengeProbe(targetId, { reprobe: true, deadline, strict, forceFull: opts.forceFull });
@@ -2945,6 +2977,8 @@ export function createPageHelperHandler(
     if (rawTargetId === undefined) implicitCdpTarget = cdpTarget;
     const targetId = rawTargetId ?? extensionTarget;
     const quiet = input["quiet"] === true;
+    noteTimingNatural(isNatural(input));
+    noteTimingSite(siteByTab.get(tabKeyOf(targetId)) ?? "");
 
     switch (action) {
       case "snap": {
@@ -2993,6 +3027,7 @@ export function createPageHelperHandler(
         // Attach per-site agent notes if present for the page's origin.
         const urlMatch = /^# .* \| (https?:\/\/[^\s]+)/.exec(out);
         if (urlMatch?.[1]) {
+          rememberSite(targetId, urlMatch[1]);
           const header = await noteHeaderForUrl(urlMatch[1], daemonSessionId, options.notesDir);
           if (header) out = `${header}\n${out}`;
         }
@@ -3109,6 +3144,7 @@ export function createPageHelperHandler(
         const start = await evalHelper({ kind: "bc", method: "baseline" }, targetId);
         if (start && !start.ok) return start;
         const startUrl = start?.ok ? valueOf(start) : "";
+        rememberSite(targetId, startUrl);
         let prevUrl = startUrl;
         const out: string[] = [];
         let stopped: string | undefined;
@@ -3177,6 +3213,7 @@ export function createPageHelperHandler(
           if (stopped) break;
           const stepInput: Json = {
             ...(input["fast"] === true ? { fast: true } : {}),
+            ...(input["noPaste"] === true ? { noPaste: true } : {}),
             ...(input["_natural"] !== undefined ? { _natural: input["_natural"] } : {}),
             ...step.input,
             quiet: true,
@@ -3199,7 +3236,7 @@ export function createPageHelperHandler(
           }
           const isLastStep = i === steps.length - 1;
           const settleStartedAt = now();
-          const state = await evalHelper(
+          const state = await timed("wait", () => evalHelper(
             {
               steps: [
                 { kind: "bc", method: "settle", discard: true },
@@ -3211,7 +3248,7 @@ export function createPageHelperHandler(
             },
             targetId,
             8_000,
-          );
+          ));
           let url = "";
           let wall = "";
           let rest: string[] = [];
@@ -3454,7 +3491,7 @@ export function createPageHelperHandler(
         if (paced && !forceNewTab) await pacePagination(paceKey, url);
         // Stamp the clock at dispatch, so a slow load never eats into the pagination gap.
         const navAt = now();
-        const nav = await invoke("navigate", {
+        const nav = await timed("wait", () => invoke("navigate", {
           url,
           until,
           ...(navTarget ? { targetId: navTarget } : {}),
@@ -3462,7 +3499,7 @@ export function createPageHelperHandler(
           ...(input["keepOpen"] === true ? { keepOpen: true } : {}),
           ...(forceNewTab ? { newTab: true } : {}),
           ...(sessionKey ? { sessionKey } : {}),
-        });
+        }));
         if (!nav.ok) return nav;
         const data = nav.data as Json;
         const tab = typeof data["targetId"] === "string" ? (data["targetId"] as string) : targetId;
@@ -3475,7 +3512,7 @@ export function createPageHelperHandler(
         const lines = [JSON.stringify(data)];
         if (data["reused"] === true && tab) lines.push(`# reused this session's tab ${tab}; --new-tab opens another`);
         {
-          const state = await evalHelper(
+          const state = await timed("wait", () => evalHelper(
             {
               steps: [
                 { kind: "bc", method: "settle", discard: true },
@@ -3488,7 +3525,7 @@ export function createPageHelperHandler(
             },
             tab,
             8_000,
-          );
+          ));
           let final = "";
           let chars = 0;
           let wall = "";
@@ -3517,6 +3554,7 @@ export function createPageHelperHandler(
             }
             return state;
           }
+          rememberSite(tab, final || url);
           const challengeBackend = challengeBackendOf(tab);
           const challenge = await checkChallenge(tab, { wallHint: wall, knownUrl: final || url });
           if (challenge.status === "block") {

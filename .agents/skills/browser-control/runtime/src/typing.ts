@@ -182,6 +182,25 @@ export function classifyFieldKind(text: string, hint = ""): FieldKind {
   return shapes.some((re) => re.test(t)) || STRUCTURED_HINT.test(hint) ? "structured" : "prose";
 }
 
+/** Natural `type` pastes text at least this long instead of typing each character. */
+export const PASTE_MIN_CHARS = 200;
+
+export interface PasteDecision {
+  /** Characters (code points) in the text. */
+  chars: number;
+  /** The call types naturally (not `--fast`, not natural off). */
+  natural: boolean;
+  /** A password or secure field, or one whose type could not be read. */
+  secure: boolean;
+  keys?: boolean;
+  noPaste?: boolean;
+}
+
+/** Paste (insert all but the last character, then a real final key) only for long natural text. */
+export function shouldPaste(d: PasteDecision): boolean {
+  return d.natural && !d.secure && d.keys !== true && d.noPaste !== true && d.chars >= PASTE_MIN_CHARS;
+}
+
 const clamp = (n: number, min: number, max: number): number => Math.min(max, Math.max(min, n));
 const gauss = (rng: () => number): number =>
   Math.sqrt(-2 * Math.log(Math.max(1e-9, rng()))) * Math.cos(2 * Math.PI * rng());

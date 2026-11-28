@@ -258,6 +258,8 @@ async function main(): Promise<number> {
   const env = {
     ...inherited,
     XDG_CONFIG_HOME: xdg,
+    // The timing log lands here, never in the user's own cache.
+    XDG_CACHE_HOME: join(xdg, "cache"),
     BROWSER_CONTROL_BACKENDS: "extension",
     BROWSER_CONTROL_DAEMON_DIR: daemonDir,
     // The pacing check reads each planned think pause from the `do` output; without this the daemon adds no
@@ -619,16 +621,28 @@ async function main(): Promise<number> {
       "natural-fill-5": () => fillRun(5),
       "natural-type-600": async () => {
         // A 600-character natural type in one step must not hit a per-call timer, and must read back exactly.
+        // "no-paste" keeps it typed key by key; long text pastes by default.
         const longText = Array.from({ length: 600 }, (_, i) => "abcdefghij klmnopqrst uvwxyz.,"[i % 30]).join("");
         await bc(["call", "clear_target"]);
         const longNav = await bc(["nav", `${base}/form`]);
         const longTab = /"targetId":"(extension:[^"]+)"/.exec(longNav)?.[1] ?? "";
         const typeT0 = Date.now();
-        const longOut = await bc(["do", JSON.stringify([{ type: ["Notes", longText] }])], 300_000);
+        const longOut = await bc(["do", JSON.stringify([{ type: ["Notes", longText, "no-paste"] }])], 300_000);
         const typeMs = Date.now() - typeT0;
         const longGot = await evalJs(`String(document.getElementById('f-notes').value === ${JSON.stringify(longText)})`);
         record("natural-type-600", !/FAILED|STOPPED/.test(longOut) && /true/.test(longGot), `${longGot} ${typeMs}ms :: ${longOut}`);
         console.log(`TIMING natural-type-600 ms=${typeMs}`);
+        // The default path pastes the same text (insert, then one real final key) and reads it back exactly.
+        await evalJs("document.getElementById('f-notes').value = ''; 1");
+        const pasteOut = await bc(["do", JSON.stringify([{ type: ["Notes", longText] }])], 60_000);
+        const pasteGot = await evalJs(`String(document.getElementById('f-notes').value === ${JSON.stringify(longText)})`);
+        record(
+          "paste-type-600",
+          !/FAILED|STOPPED/.test(pasteOut) && /# pasted 600 chars \(long text\)/.test(pasteOut) && /true/.test(pasteGot),
+          `${pasteGot} :: ${pasteOut}`,
+        );
+        const timingOut = await bc(["timing", "--last", "5"]);
+        record("timing-log", /# timing: \d+ commands?/.test(timingOut) && /typing/.test(timingOut), timingOut);
         if (longTab) await bc(["close", longTab]);
       },
       "busy-page-rerun": async () => {

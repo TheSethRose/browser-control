@@ -154,13 +154,25 @@ The daemon is `cli.ts --serve <socket>`, built in `daemon.ts` (with page executi
 `src/page-runner.ts` and OCR/picture tracking in `src/picture.ts`). Its client is
 `.agents/skills/browser-control/scripts/browser-control-daemon`, a small `curl` wrapper with
 these commands: `start`, `eval`, `nav`, `close`, `tabs`, `call`, `ops`, `default`, `status`,
-`check-update`, `stop --force` and `extension`. It also exposes page helpers through the
+`timing`, `check-update`, `stop --force` and `extension`. It also exposes page helpers through the
 daemon (`snap`, `text`, `form`, `query`, `read-urls`, `ocr`, `shot`, `click`, `hover`, `type`,
 `select`, `upload`, `drag`, `wait`, `key`, `fill`, `do`, `dialog`, `emulate`, `handoff`,
 `value`, `verdict`, `health`, `styles`, `issues`, `perf`, `notes`, `flow`, `script` and
 `solve_captcha`). On
 CDP tabs they inject `src/page-helpers.js.txt` once per document. On extension tabs the
 extension runs the same helper. They add no capability operations. `SKILL.md` lists every command and flag.
+
+In natural mode, `type` (and each `type` step in `do` or value in `fill`) pastes text of 200 or
+more characters: it inserts all but the last character, then sends the last one as a real key,
+and prints `# pasted <n> chars (long text)`. It never pastes into a password or secure field, or
+with `--keys` or `--no-paste`. Shorter text is typed key by key as before.
+
+The daemon logs one JSON line per command to `$XDG_CACHE_HOME/browser-control/timing.jsonl`
+(default `~/.cache/browser-control/`, mode 0600): time, command, the tab's host, ok, and the
+total split into deliberate pauses, typing, and page waits. It never logs typed text, URLs with
+paths, selectors, labels, or argument values. Past 2 MB the file rolls to `timing.1.jsonl`, so
+it stays near 4 MB. `timing [--last <n>] [--site <host>] [--json]` summarizes the last n
+commands (default 200) and lists the 5 slowest. `BROWSER_CONTROL_TIMING=off` turns the log off.
 
 One long-running process answers requests over a Unix socket. Every command starts the
 daemon if it isn't running. The daemon connects on the first call that needs a browser. It

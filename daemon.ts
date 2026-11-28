@@ -13,6 +13,7 @@
 //   GET  /tabs               one page per line, "*" marks the active target
 //   GET  /ops                one operation per line with its input names
 //   GET  /status             daemon pid, version, build hash + get_browser_status
+//   GET  /timing             timing log summary (?last=<n>&site=<host>&json=1); reads no browser
 //   GET  /extension/<sub>    status | diagnostics (JSON), browsers (one per line); no secrets
 //                            status takes ?wait=<ms> (max 60 s) to wait for a first connection
 //   POST /stop               dispose and exit
@@ -37,6 +38,16 @@ import { disposeOcr } from "./src/ocr";
 import { createPageHelperHandler, formatAxTree, matchTab } from "./src/page-runner";
 import { imageWidth } from "./src/picture";
 import { escapeControls, withRemedy, wrapUntrusted } from "./src/safety";
+import {
+  appendTiming,
+  newTimingAcc,
+  readTimingRows,
+  runTimed,
+  selectTimingRows,
+  summarizeTiming,
+  timingEnabled,
+  timingRow,
+} from "./src/timing";
 
 export { createPageHelperHandler, formatAxTree, imageWidth, matchTab };
 
@@ -119,6 +130,7 @@ export async function serveDaemon(capabilityDir: string, socketPath: string): Pr
   const build = buildHash(process.argv[1]);
   const version = readVersion(capabilityDir);
   const buildFile = `${socketPath}.build`;
+  const logTiming = timingEnabled();
 
   try {
     writeFileSync(buildFile, `${build}\n`);
@@ -207,9 +219,20 @@ export async function serveDaemon(capabilityDir: string, socketPath: string): Pr
       const url = new URL(request.url);
       const [route, operation] = url.pathname.slice(1).split("/");
       const started = performance.now();
-      const reply = await respond(request, url, route ?? "", operation ?? "");
+      const acc = newTimingAcc();
+      const reply = await runTimed(acc, () => respond(request, url, route ?? "", operation ?? ""));
+      const totalMs = performance.now() - started;
       if (route !== "status") {
-        console.log(`${new Date().toISOString()} ${Math.round(performance.now() - started)}ms ${reply.status} /${route}${operation ? `/${operation}` : ""}`);
+        console.log(`${new Date().toISOString()} ${Math.round(totalMs)}ms ${reply.status} /${route}${operation ? `/${operation}` : ""}`);
+      }
+      // Status probes and timing reads are not commands. The write is queued, never awaited.
+      if (logTiming && route !== "status" && route !== "timing") {
+        try {
+          const cmd = route === "page" ? (operation ?? "") : operation ? `${route}:${operation}` : (route ?? "");
+          void appendTiming(timingRow(cmd, reply.status < 400, totalMs, acc));
+        } catch {
+          /* logging never fails a command */
+        }
       }
       return reply;
     },
@@ -372,6 +395,13 @@ export async function serveDaemon(capabilityDir: string, socketPath: string): Pr
             })
             .join("\n")}\n`,
         );
+      case "timing": {
+        const last = Number(url.searchParams.get("last") ?? "");
+        const site = url.searchParams.get("site") ?? undefined;
+        const rows = selectTimingRows(await readTimingRows(), { last: Number.isFinite(last) && last > 0 ? last : undefined, site });
+        const out = url.searchParams.get("json") === "1" ? rows.map((r) => JSON.stringify(r)).join("\n") : summarizeTiming(rows);
+        return new Response(`${escapeControls(out)}\n`);
+      }
       case "status": {
         const status = await invoke("get_browser_status");
         return json(

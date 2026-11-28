@@ -23,6 +23,9 @@
 #                                     Each call resolves it here (env, then file) and sends on/off, so status
 #                                     matches what runs
 #   ops | status | check-update [--force]
+#   timing [--last <n>] [--site <host>] [--json]   where the last n commands (default 200) spent
+#                                     their time: pause, typing, page wait, other, plus the 5 slowest.
+#                                     --json prints the raw rows. BROWSER_CONTROL_TIMING=off stops the log
 #
 # Chrome extension (no remote-debugging prompt):
 #   extension setup [extensionDir]    pair this machine and turn the extension backend on;
@@ -62,7 +65,8 @@
 #   emulate [--viewport WxH[@scale]] [--mobile] [--color-scheme dark|light]
 #           [--reduced-motion] [--offline] [--ua <str>] [--reset]
 #   handoff <message> [--timeout <s>]            overlay for the user, wait, then continue
-#   type [--fast] [--keys] <ref|label> <text> | type --focused [--fast] <text>
+#   type [--fast] [--keys] [--no-paste] <ref|label> <text> | type --focused [--fast] <text>
+#                                     natural typing pastes text of 200+ characters; --no-paste types it all
 #   select [--fast] <ref|label> <option> native <select> or ARIA combobox
 #   upload <ref|label> <path>         <input type="file"> (never opens OS picker)
 #   drag <from> <to> [--side before|after]        HTML5 drag-and-drop or mouse drag
@@ -385,9 +389,10 @@ wait_text=""; wait_selector=""; wait_url=""; timeout=""
 filter=""; limit=""; fields=""; concurrency=""; side=""; duration=""; kind=""; properties=""; site=""
 browser=""; viewport=""; color_scheme=""; ua=""; mobile=false; reduced_motion=false; offline=false; reset_flag=false
 max_time=""; new_window=""; keep_open=""; new_tab=""
+no_paste=""; last=""; json_out=""
 params_list=(); where_list=()
 args=()
-case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | type | select | upload | drag | wait | key | value | shot | nav | eval | close | fill | do | verdict | health | styles | issues | perf | dialog | emulate | handoff | solve_captcha | notes | flow | script)
+case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | type | select | upload | drag | wait | key | value | shot | nav | eval | close | fill | do | verdict | health | styles | issues | perf | dialog | emulate | handoff | solve_captcha | notes | flow | script | timing)
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --match) match="${2:?--match needs text from the tab url or title}"; shift 2 ;;
@@ -439,6 +444,13 @@ case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | ty
         [[ "$cmd" == nav ]] || fail INPUT_INVALID "unknown flag: $1 ($1 works only with nav)"
         case "$1" in --new-window) new_window=1 ;; --new-tab) new_tab=1 ;; *) keep_open=1 ;; esac
         shift ;;
+      --no-paste)
+        [[ "$cmd" == type || "$cmd" == fill || "$cmd" == do ]] || fail INPUT_INVALID "unknown flag: $1 (--no-paste works only with type, fill and do)"
+        no_paste=1; shift ;;
+      --last) last="${2:?--last needs a number}"; shift 2 ;;
+      --json)
+        [[ "$cmd" == timing ]] || fail INPUT_INVALID "unknown flag: $1 (--json works only with timing)"
+        json_out=1; shift ;;
       --param) params_list+=("${2:?--param needs key=value}"); shift 2 ;;
       --where) where_list+=("${2:?--where needs field=value}"); shift 2 ;;
       --) shift; while [[ $# -gt 0 ]]; do args+=("$1"); shift; done ;;
@@ -649,7 +661,8 @@ case "$cmd" in
       exit 0
     fi
     [[ ${#args[@]} -ge 2 ]] || fail INPUT_INVALID "usage: browser-control-daemon type [--fast] [--keys] <ref|label> <text> [targetId]"
-    run POST "page/type$(query "$(arg 2)")" '{"ref":'"$(json_str "$(arg 0)")"',"text":'"$(json_str "$(arg 1)")"',"fast":'"$fast"',"keys":'"$keys"'}'
+    np=""; [[ -z "$no_paste" ]] || np=',"noPaste":true'
+    run POST "page/type$(query "$(arg 2)")" '{"ref":'"$(json_str "$(arg 0)")"',"text":'"$(json_str "$(arg 1)")"',"fast":'"$fast"',"keys":'"$keys"''"$np"'}'
     ;;
   select)
     [[ ${#args[@]} -ge 2 ]] || fail INPUT_INVALID "usage: browser-control-daemon select [--fast] <ref|label> <option> [targetId]"
@@ -693,12 +706,14 @@ case "$cmd" in
     ;;
   fill)
     [[ -n "$(arg 0)" ]] || fail INPUT_INVALID "usage: browser-control-daemon fill [--fast] '{\\\"<ref|label>\\\":\\\"<text>\\\"}' [targetId]"
-    run POST "page/do$(query "$(arg 1)")" '{"fill":'"$(body "$(arg 0)")"',"fast":'"$fast"'}'
+    np=""; [[ -z "$no_paste" ]] || np=',"noPaste":true'
+    run POST "page/do$(query "$(arg 1)")" '{"fill":'"$(body "$(arg 0)")"',"fast":'"$fast"''"$np"'}'
     ;;
   do)
     [[ -n "$(arg 0)" ]] || fail INPUT_INVALID "usage: browser-control-daemon do [--fast] '<json array of steps>' [targetId]"
     input='{"steps":'"$(body "$(arg 0)")"
     [[ "$fast" != true ]] || input+=',"fast":true'
+    [[ -z "$no_paste" ]] || input+=',"noPaste":true'
     run POST "page/do$(query "$(arg 1)")" "$input}"
     ;;
   shot)
@@ -759,6 +774,16 @@ case "$cmd" in
     run POST "page/script$(query "$(arg 1)")" "$input}"
     ;;
   verdict | health) run POST "page/$cmd$(query "$(arg 0)")" '{}' ;;
+  timing)
+    tq=""
+    if [[ -n "$last" ]]; then
+      [[ "$last" =~ ^[0-9]+$ ]] && (( 10#$last > 0 )) || fail INPUT_INVALID "--last takes a whole number above 0, e.g. --last 50"
+      tq+="&last=$((10#$last))"
+    fi
+    [[ -z "$site" ]] || tq+="&site=$(urlencode "$site")"
+    [[ -z "$json_out" ]] || tq+="&json=1"
+    run GET "timing${tq:+?${tq#&}}"
+    ;;
   call)
     [[ -n "$(arg 0)" ]] || fail INPUT_INVALID "usage: browser-control-daemon call <operation> ['<json>']"
     run POST "call/$(arg 0)" "$(arg 1)"
