@@ -76,6 +76,8 @@
 #   script '<js>' [--timeout <ms>] [--out <path>] Playwright-like loop with persistent `state`
 #   notes <get|set|append|rm|approve|list> [site] [text]
 #   flow <record|save|run|list|show|rm> [name] [--site <s>] [--param k=v] [--where f=v] [--fields a,b] [--limit <n>]
+#   recipe save <name> '<steps-json>' [--param k=v] | recipe run <name> [--param k=v] [--allow-changed]
+#   recipe <list|show|rm> [name] [--site <s>]   saved do-steps, replayed only on an exact page match
 #
 # A <ref> is e12 (from snap), f2:e5 (inside iframe 2), a41 (from snap --ax), or a control's
 # visible label in quotes. Every page command takes a targetId last or --match <text>.
@@ -383,6 +385,7 @@ cmd="${1:-}"; [[ $# -gt 0 ]] && shift
 # Flags may sit anywhere after the command; unknown --flags are rejected immediately.
 match=""; quiet=""; raw=""; all=false; ax=false; keys=false; fast=false; focused=false; marks=false; full=false; png=false; snap=""
 verify=false
+allow_changed=false
 scroll=false; reload=false; clear_flag=false
 find=""; within=""; max=""; until=""; xy=""; ref_flag=""; to=""; out_path=""
 wait_text=""; wait_selector=""; wait_url=""; timeout=""
@@ -392,7 +395,7 @@ max_time=""; new_window=""; keep_open=""; new_tab=""
 no_paste=""; last=""; json_out=""
 params_list=(); where_list=()
 args=()
-case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | type | select | upload | drag | wait | key | value | shot | nav | eval | close | fill | do | verdict | health | styles | issues | perf | dialog | emulate | handoff | solve_captcha | notes | flow | script | timing)
+case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | type | select | upload | drag | wait | key | value | shot | nav | eval | close | fill | do | verdict | health | styles | issues | perf | dialog | emulate | handoff | solve_captcha | notes | flow | recipe | script | timing)
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --match) match="${2:?--match needs text from the tab url or title}"; shift 2 ;;
@@ -411,6 +414,7 @@ case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | ty
       --reload) reload=true; shift ;;
       --clear) clear_flag=true; shift ;;
       --verify) verify=true; shift ;;
+      --allow-changed) allow_changed=true; shift ;;
       --find) find="${2:?--find needs text}"; shift 2 ;;
       --within) within="${2:?--within needs a ref or CSS selector}"; shift 2 ;;
       --max) max="${2:?--max needs a number}"; shift 2 ;;
@@ -763,6 +767,21 @@ case "$cmd" in
     if [[ ${#params_list[@]} -gt 0 ]]; then input+=',"params":'"$(kv_json_obj "${params_list[@]}")"; fi
     if [[ ${#where_list[@]} -gt 0 ]]; then input+=',"where":'"$(kv_json_obj "${where_list[@]}")"; fi
     run POST "page/flow$(query "")" "$input}"
+    ;;
+  recipe)
+    sub="$(arg 0)"; [[ -n "$sub" ]] || sub="list"
+    input='{"sub":'"$(json_str "$sub")"
+    [[ -z "$(arg 1)" ]] || input+=',"name":'"$(json_str "$(arg 1)")"
+    if [[ "$sub" == "save" ]]; then
+      [[ -n "$(arg 2)" ]] || fail INPUT_INVALID "usage: browser-control-daemon recipe save <name> '<steps-json>' [--param k=v] [targetId]"
+      input+=',"steps":'"$(body "$(arg 2)")"
+    fi
+    [[ -z "$site" ]] || input+=',"site":'"$(json_str "$site")"
+    [[ "$allow_changed" != true ]] || input+=',"allowChanged":true'
+    [[ "$fast" != true ]] || input+=',"fast":true'
+    if [[ ${#params_list[@]} -gt 0 ]]; then input+=',"params":'"$(kv_json_obj "${params_list[@]}")"; fi
+    if [[ "$sub" == "save" ]]; then tid="$(arg 3)"; else tid="$(arg 2)"; fi
+    run POST "page/recipe$(query "$tid")" "$input}"
     ;;
   script)
     [[ ${#args[@]} -ge 1 ]] || fail INPUT_INVALID "usage: browser-control-daemon script [--fast] '<js>' [--timeout <ms>] [--out <path>] [targetId]"

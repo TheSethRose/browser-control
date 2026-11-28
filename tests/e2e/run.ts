@@ -683,6 +683,25 @@ async function main(): Promise<number> {
         );
         if (busyTab) await bc(["close", busyTab]);
       },
+      recipe: async () => {
+        // Save once, reload, snap offers it, run it with a param; a relabelled control then refuses with nothing typed.
+        await bc(["call", "clear_target"]);
+        const recipeTab = /"targetId":"(extension:[^"]+)"/.exec(await bc(["nav", `${base}/form`]))?.[1] ?? "";
+        const recipeSteps = JSON.stringify([{ type: ["Full name", "Ada Lovelace"] }, { select: ["Country", "Canada"] }, { click: "Accept terms" }]);
+        await check("recipe-save", ["recipe", "save", "e2e-signup", recipeSteps, "--param", "who=Ada Lovelace"], /saved recipe e2e-signup .*3 step\(s\)/);
+        await bc(["nav", `${base}/form`, recipeTab]);
+        await check("recipe-offered", ["snap"], /# recipe: e2e-signup \(exact match\) .*--param who=<who>/);
+        const ran = await check("recipe-run", ["recipe", "run", "e2e-signup", "--param", "who=Grace Hopper"], /# recipe e2e-signup: exact match/, 120_000);
+        const recipeRead = "[document.getElementById('f-name').value, document.getElementById('f-country').value, String(document.getElementById('f-terms').checked)].join('|')";
+        const got = await evalJs(recipeRead);
+        record("recipe-run-values", got.includes("Grace Hopper|ca|true") && !/FAILED|STOPPED/.test(ran), `${got} :: ${ran}`);
+        await bc(["nav", `${base}/form`, recipeTab]);
+        await evalJs("document.getElementById('f-terms').parentElement.lastChild.textContent = ' Agree'; 1");
+        await check("recipe-changed-not-offered", ["snap"], /^(?![\s\S]*# recipe:)/);
+        await check("recipe-mismatch", ["recipe", "run", "e2e-signup", "--param", "who=Nobody"], /RECIPE_MISMATCH: .*missing: checkbox "Accept terms"/);
+        await checkEval("recipe-mismatch-untouched", "document.getElementById('f-name').value === '' ? 'empty' : 'typed'", /empty/);
+        if (recipeTab) await bc(["close", recipeTab]);
+      },
       "backends-file": async () => {
         // The backends file the wrapper writes steers the shipped daemon and outranks the env var.
         const tid = /extension:[A-Za-z0-9:@-]*[A-Za-z0-9]/.exec(await bc(["tabs"]))?.[0] ?? "";

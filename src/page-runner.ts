@@ -63,8 +63,22 @@ import {
   type Point2D,
   type Viewport,
 } from "./natural";
-import { appendNote, approveNote, getNote, listNotes, noteHeaderForUrl, removeNote, setNote } from "./notes";
+import { appendNote, approveNote, getNote, listNotes, normalizeSite, noteHeaderForUrl, removeNote, setNote } from "./notes";
 import { recognizeText, type Recognizer } from "./ocr";
+import {
+  buildRecipe,
+  fillRecipeSteps,
+  listRecipes,
+  loadRecipeFile,
+  matchRecipe,
+  normalizeRecipePath,
+  parseControls,
+  recipeOfferLine,
+  recipesForSite,
+  removeRecipeFile,
+  saveRecipeFile,
+  type RecipePage,
+} from "./recipes";
 import {
   KEYS,
   PAGE_HELPERS_SOURCE,
@@ -107,7 +121,7 @@ const DIALOG_HINT = "the page stopped responding; a JavaScript dialog is probabl
 const PAGE_ACTIONS = [
   "snap", "text", "form", "query", "read-urls", "ocr", "shot", "click", "hover", "type", "select",
   "upload", "drag", "wait", "key", "fill", "do", "value", "nav", "verdict", "health",
-  "styles", "issues", "perf", "dialog", "emulate", "handoff", "notes", "flow", "script", "solve_captcha",
+  "styles", "issues", "perf", "dialog", "emulate", "handoff", "notes", "flow", "recipe", "script", "solve_captcha",
 ] as const;
 
 const DEFAULT_HANDOFF_TIMEOUT_MS = 10 * 60 * 1000;
@@ -306,6 +320,7 @@ export function createPageHelperHandler(
   options: {
     notesDir?: string;
     flowsDir?: string;
+    recipesDir?: string;
     sessionId?: string;
     sleep?: (ms: number) => Promise<void>;
     rng?: () => number;
@@ -2317,6 +2332,101 @@ export function createPageHelperHandler(
     }
   }
 
+  /**
+   * The page's whole control set, read attach-free in one bc call. `within: "body"` keeps this read out of
+   * snap's diff baseline, and `full` skips folding and the size budget, so every control is listed.
+   */
+  async function readRecipePage(targetId?: string): Promise<RecipePage | InvokeResult> {
+    const res = await evalHelper(
+      { steps: [{ kind: "href" }, { kind: "bc", method: "snapshot", args: [{ within: "body", full: true }] }], join: "\n" },
+      targetId,
+      8_000,
+    );
+    if (!res.ok) return res;
+    const [href = "", ...rest] = valueOf(res).split("\n");
+    return { site: normalizeSite(href), path: normalizeRecipePath(new URL(href).pathname), controls: parseControls(rest.join("\n")) };
+  }
+
+  /** One `# recipe:` line per saved recipe that exactly matches this page; "" when the site has none. */
+  async function recipeOffers(targetId: string | undefined, url: string): Promise<string> {
+    try {
+      const saved = await recipesForSite(normalizeSite(url), options.recipesDir);
+      if (saved.length === 0) return "";
+      const page = await readRecipePage(targetId);
+      if ("ok" in page) return "";
+      const lines = saved.filter((r) => matchRecipe(r, page).exact).map(recipeOfferLine);
+      return lines.length ? `\n${lines.join("\n")}` : "";
+    } catch {
+      return "";
+    }
+  }
+
+  async function handleRecipe(input: Json, targetId?: string): Promise<InvokeResult> {
+    const sub = String(input["sub"] ?? "list").toLowerCase();
+    const name = typeof input["name"] === "string" ? input["name"].trim() : "";
+    const params = (input["params"] && typeof input["params"] === "object" ? input["params"] : {}) as Record<string, string>;
+    const fail = (err: unknown) => {
+      const msg = (err as Error).message;
+      return failure(msg.startsWith("INPUT_INVALID") ? "INPUT_VALIDATION_FAILED" : "EXECUTION_FAILED", msg);
+    };
+    try {
+      let site = typeof input["site"] === "string" && input["site"].trim() !== "" ? normalizeSite(input["site"]) : "";
+      if (sub === "list" || sub === "show" || sub === "rm" || sub === "delete") {
+        if (!site) {
+          const host = await readProperty("host", targetId, { isolated: true });
+          if (host.ok && valueOf(host)) site = normalizeSite(valueOf(host));
+        }
+        if (sub === "list") return success(await listRecipes(site || undefined, options.recipesDir));
+        if (!site) return failure("INPUT_VALIDATION_FAILED", "INPUT_INVALID: pass --site or select a tab");
+        if (!name) return failure("INPUT_VALIDATION_FAILED", `INPUT_INVALID: recipe ${sub} needs a name`);
+        if (sub === "show") return success(JSON.stringify(await loadRecipeFile(name, site, options.recipesDir), null, 2));
+        return success(await removeRecipeFile(name, site, options.recipesDir));
+      }
+      if (sub !== "save" && sub !== "run") {
+        return failure("INPUT_VALIDATION_FAILED", "INPUT_INVALID: recipe subcommand must be save, run, list, show, or rm");
+      }
+      if (!name) return failure("INPUT_VALIDATION_FAILED", `INPUT_INVALID: recipe ${sub} needs a name`);
+      const page = await readRecipePage(targetId);
+      if ("ok" in page) return page;
+      if (sub === "save") {
+        const parsed = parseSteps({ steps: input["steps"] });
+        if (typeof parsed === "string") return failure("INPUT_VALIDATION_FAILED", `INPUT_INVALID: ${parsed}`);
+        if (parsed.length === 0) return failure("INPUT_VALIDATION_FAILED", "INPUT_INVALID: no steps given");
+        const recipe = buildRecipe(name, page, input["steps"] as unknown[], params);
+        const file = await saveRecipeFile(recipe, options.recipesDir);
+        return success(
+          `saved recipe ${recipe.name} (${recipe.site}${recipe.path}): ${recipe.steps.length} step(s), ${recipe.controls.length} control(s)\n` +
+            `params: ${recipe.params.map((p) => p.name).join(", ") || "(none)"}\nfile: ${file}`,
+        );
+      }
+      const recipe = await loadRecipeFile(name, page.site, options.recipesDir);
+      const match = matchRecipe(recipe, page);
+      if (!match.exact && !(match.usable && input["allowChanged"] === true)) {
+        const hint = match.usable ? "; pass --allow-changed to run it anyway" : "";
+        return failure("EXECUTION_FAILED", `RECIPE_MISMATCH: ${recipe.name} does not match this page exactly: ${match.diffs.join("; ")}${hint}. Nothing was run.`);
+      }
+      const steps = fillRecipeSteps(recipe, params);
+      const res = await handlePage(
+        "do",
+        {
+          steps,
+          ...(input["fast"] === true ? { fast: true } : {}),
+          ...(input["_natural"] !== undefined ? { _natural: input["_natural"] } : {}),
+          ...(input["quiet"] === true ? { quiet: true } : {}),
+        },
+        targetId,
+      );
+      if (!res.ok) return failure(res.error.code, `RECIPE_STOPPED: recipe ${recipe.name}; no retry was made.\n${res.error.message}`);
+      recipe.runs += 1;
+      recipe.lastRunAt = new Date().toISOString();
+      await saveRecipeFile(recipe, options.recipesDir).catch(() => {});
+      const head = `# recipe ${recipe.name}: ${match.exact ? "exact match" : "changed page (--allow-changed)"}, ${steps.length} step(s)`;
+      return success(`${head}\n${valueOf(res)}`);
+    } catch (err) {
+      return fail(err);
+    }
+  }
+
   let runScript: ReturnType<typeof createScriptRunner>;
 
   /** Move the pointer onto a ref/label or `--xy` point without pressing a button. */
@@ -3039,13 +3149,18 @@ export function createPageHelperHandler(
           const ax = await snapAx(undefined, targetId);
           if (ax.ok && valueOf(ax).includes("\n- ")) out += `\n# No controls found in the DOM.\n${valueOf(ax)}`;
         }
+        if (!challengePrefix && !find && !within && urlMatch?.[1]) out += await recipeOffers(targetId, urlMatch[1]);
         if (challengePrefix) out = `${challengePrefix}\n${out}`;
         return maybeSaveOut(challengeMeta ? { ok: true, data: { value: out, challenge: challengeMeta } } : success(out), input);
       }
 
       case "form": {
         const opts: Json = typeof input["within"] === "string" && input["within"] !== "" ? { within: input["within"] } : {};
-        return maybeSaveOut(await evalHelper({ kind: "bc", method: "form", args: [opts] }, targetId), input);
+        const res = await evalHelper({ kind: "bc", method: "form", args: [opts] }, targetId);
+        if (!res.ok || opts["within"]) return maybeSaveOut(res, input);
+        const host = await readProperty("host", targetId, { isolated: true });
+        const offers = host.ok && valueOf(host) ? await recipeOffers(targetId, valueOf(host)) : "";
+        return maybeSaveOut(offers ? success(`${valueOf(res)}${offers}`) : res, input);
       }
 
       case "query": {
@@ -3634,6 +3749,9 @@ export function createPageHelperHandler(
 
       case "flow":
         return handleFlow(input, targetId);
+
+      case "recipe":
+        return handleRecipe(input, targetId);
 
       case "script":
         return runScript(input, targetId);
