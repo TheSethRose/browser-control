@@ -7,6 +7,18 @@ const iso = (ms: number) => new Date(ms).toISOString();
 const NOW = Date.parse("2026-11-28T12:00:00.000Z");
 
 describe("extension pacing summary and view", () => {
+  test("a summary the background already normalised still draws its cards and rows (popup normalises again)", () => {
+    const now = Date.parse("2026-11-28T12:00:00Z");
+    const daemon = {
+      requests: [{ host: "a.test", at: "2026-11-28T11:59:00Z" }],
+      fast: ["b.test"],
+      careful: [{ host: "c.test", until: "2026-11-29T12:00:00Z", kind: "captcha" }],
+    };
+    const view = pacingView(normalizePacingSummary(daemon), now, "en-US");
+    expect(view.cards.map((c: { text: string }) => c.text)).toEqual(["Agent asks: fast mode on a.test"]);
+    expect(view.rows.map((r: { host: string; button: string }) => `${r.host} ${r.button}`)).toEqual(["b.test Remove", "c.test Clear"]);
+  });
+
   test("requests are newest first, at most 3; malformed entries are dropped", () => {
     const s = normalizePacingSummary({
       requests: [1, 2, 3, 4].map((i) => ({ host: `h${i}.test`, at: iso(NOW + i) })).concat([{ host: "<b>", at: iso(NOW) }]),

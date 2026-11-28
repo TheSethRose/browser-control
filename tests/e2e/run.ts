@@ -659,6 +659,43 @@ async function main(): Promise<number> {
           new RegExp(`# careful: captcha wall seen on ${host}; slowed until \\S+ \\(--fast ignored\\)`),
         );
         if (wallTab) await bc(["close", wallTab]);
+
+        // The user's side: a pending fast request shows as a card in the real popup, and Allow applies it.
+        await check("site-pacing-request", ["pace", "request-fast", "approve.test"], /must click Allow/);
+        const targets = (await devtools.send("Target.getTargets")).targetInfos as Array<{ type: string; url: string }>;
+        const extOrigin = /^chrome-extension:\/\/[a-p]{32}/.exec(targets.find((x) => x.type === "service_worker" && x.url.startsWith("chrome-extension://"))?.url ?? "")?.[0];
+        let card = "no extension service worker";
+        let allowed = "";
+        if (extOrigin) {
+          const { targetId } = await devtools.send("Target.createTarget", { url: `${extOrigin}/popup.html` });
+          const { sessionId } = await devtools.send("Target.attachToTarget", { targetId, flatten: true });
+          // The new tab starts on about:blank, so the first evaluate can land before popup.html commits.
+          const popupEval = async (expression: string): Promise<string> => {
+            for (let i = 0; ; i++) {
+              try {
+                return String((await devtools.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, sessionId))?.result?.value ?? "");
+              } catch (err) {
+                if (i >= 5 || !/context was destroyed|Cannot find context/i.test(String(err))) throw err;
+                await sleep(500);
+              }
+            }
+          };
+          await sleep(500);
+          card = await popupEval(
+            "(async()=>{for(let i=0;i<16;i++){const el=document.getElementById('pacingRequests');if(el&&!el.hidden&&el.textContent.includes('approve.test'))return el.textContent;await new Promise(r=>setTimeout(r,250));}const el=document.getElementById('pacingRequests');return 'hidden='+el?.hidden+' text='+(el?.textContent??'missing');})()",
+          );
+          if (!card.includes("approve.test")) {
+            card += " :: probe " + (await popupEval("(async()=>JSON.stringify(await chrome.runtime.sendMessage({type:'pacing',action:'summary'})))()"));
+            card += " :: url " + (await popupEval("location.href"));
+          }
+          allowed = await popupEval(
+            "(async()=>{const b=[...document.querySelectorAll('#pacingRequests button')].find(x=>x.textContent.trim()==='Allow');if(!b)return 'no Allow button';b.click();await new Promise(r=>setTimeout(r,1500));return 'clicked';})()",
+          );
+          await devtools.send("Target.closeTarget", { targetId }).catch(() => {});
+        }
+        record("site-pacing-popup-card", /Agent asks: fast mode on approve\.test/.test(card), card);
+        record("site-pacing-popup-allow", allowed === "clicked", allowed);
+        await check("site-pacing-approved", ["pace", "status"], /^approve\.test {2}fast$/m);
       },
       "busy-page-rerun": async () => {
         // A browser-side tabs.update commits a new document while a helper call waits on a busy page.

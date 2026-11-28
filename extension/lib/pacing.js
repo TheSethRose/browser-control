@@ -5,9 +5,10 @@ export const MAX_REQUEST_CARDS = 3;
 const HOST_RE = /^[a-z0-9.-]+(?::\d{1,5})?$/;
 
 const host = (v) => (typeof v === "string" && HOST_RE.test(v) ? v : "");
+// The background normalises the daemon's reply and the popup normalises it again, so both forms count.
 const time = (v) => {
-  const t = typeof v === "string" ? Date.parse(v) : NaN;
-  return Number.isFinite(t) ? t : 0;
+  const t = typeof v === "number" ? v : typeof v === "string" ? Date.parse(v) : NaN;
+  return Number.isFinite(t) && t > 0 ? t : 0;
 };
 
 /** The summary the popup renders; anything malformed is dropped. Requests newest first, at most 3. */
