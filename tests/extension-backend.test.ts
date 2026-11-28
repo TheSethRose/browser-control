@@ -40,6 +40,7 @@ import {
 import * as extFramesRaw from "../extension/lib/frames.js";
 import { route } from "../src/backends/router";
 import { BackendUnavailable } from "../src/backends/types";
+import { effectiveLevel, loadPacing } from "../src/pacing";
 import { PAGE_HELPERS_VERSION } from "../src/page-helpers";
 import { createPageHelperHandler } from "../src/page-runner";
 
@@ -2537,5 +2538,47 @@ describe("relay handshake tracking, fix lines, and timeout", () => {
     );
     expect(backend.hasActive?.()).toBe(true);
     expect(cdpLog).toEqual([]);
+  });
+});
+
+describe("pacing decisions over the relay", () => {
+  test("approveFast and clearWall apply only on the paired extension connection", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bc-relay-pacing-"));
+    tempDirs.push(dir);
+    const pacingFile = join(dir, "pacing.json");
+    const recent = new Date(Date.now() - 60_000).toISOString();
+    await Bun.write(
+      pacingFile,
+      JSON.stringify({ version: 1, sites: {}, walls: { "b.test": [{ kind: "captcha", at: recent }] }, requests: { "a.test": { at: recent } } }),
+    );
+    const token = randomBytes(32).toString("hex");
+    const backend = createExtensionBackend({ ...allocPortWindow(), token, waitConnectMs: 500, pacingFile });
+    disposables.push(backend);
+    await backend.start!();
+    const port = backend.getPort()!;
+
+    // Before the handshake a pacing message is a bad hello: the socket closes and nothing changes.
+    const stranger = openWs(`ws://127.0.0.1:${port}/extension`);
+    await waitOpen(stranger);
+    stranger.send(JSON.stringify({ type: "pacing", id: 1, action: "approveFast", host: "a.test" }));
+    expect((await waitClose(stranger)).code).toBe(CLOSE_BAD_HELLO);
+    const level = () => effectiveLevel(loadPacing(pacingFile), "a.test", Date.now());
+    expect(level()).toBe("natural");
+
+    const { ws } = await connectMockExtension(port, token);
+    const ask = async (msg: Record<string, unknown>) => {
+      const reply = waitMessage(ws);
+      ws.send(JSON.stringify({ type: "pacing", ...msg }));
+      return reply;
+    };
+    const summary = await ask({ id: 2, action: "summary" });
+    expect(summary).toMatchObject({ type: "pacing.summary", id: 2, ok: true, summary: { requests: [{ host: "a.test" }], fast: [] } });
+    expect((summary["summary"] as { careful: Array<{ host: string }> }).careful.map((c) => c.host)).toEqual(["b.test"]);
+
+    expect(await ask({ id: 3, action: "approveFast", host: "a.test" })).toMatchObject({ ok: true, summary: { requests: [], fast: ["a.test"] } });
+    expect(level()).toBe("fast");
+    expect(await ask({ id: 4, action: "clearWall", host: "b.test" })).toMatchObject({ ok: true, summary: { careful: [] } });
+    expect(await ask({ id: 5, action: "setNatural", host: "a.test" })).toMatchObject({ ok: true, summary: { fast: [] } });
+    expect(await ask({ id: 6, action: "turbo", host: "a.test" })).toMatchObject({ ok: false });
   });
 });

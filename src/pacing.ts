@@ -270,6 +270,74 @@ export function runPaceCommand(input: Record<string, unknown>, file: string, nor
   };
 }
 
+export type PacingSummary = {
+  requests: Array<{ host: string; at: string; reason?: string }>;
+  fast: string[];
+  careful: Array<{ host: string; until: string; kind: string }>;
+};
+
+const SUMMARY_LIMIT = 50;
+
+/** What the extension popup shows: pending requests (newest first), fast sites, careful sites. */
+export function pacingSummary(state: PacingState, now: number): PacingSummary {
+  const hosts = [...new Set([...Object.keys(state.sites), ...Object.keys(state.walls)])].sort();
+  const careful: PacingSummary["careful"] = [];
+  const fast: string[] = [];
+  for (const host of hosts) {
+    const info = carefulInfo(state, host, now);
+    if (info) careful.push({ host, until: iso(info.until), kind: info.kind });
+    else if (state.sites[host]?.level === "fast") fast.push(host);
+  }
+  const requests = Object.entries(state.requests)
+    .filter(([, r]) => now - ms(r.at) <= REQUEST_TTL_MS)
+    .sort(([, a], [, b]) => ms(b.at) - ms(a.at))
+    .map(([host, r]) => ({ host, at: r.at, ...(r.reason ? { reason: r.reason } : {}) }));
+  return { requests: requests.slice(0, SUMMARY_LIMIT), fast: fast.slice(0, SUMMARY_LIMIT), careful: careful.slice(0, SUMMARY_LIMIT) };
+}
+
+/**
+ * The user's decisions from the extension popup. Only the extension relay calls this, after the
+ * paired handshake; no command, flag, environment variable or MCP route reaches it.
+ */
+export function applyUserDecision(state: PacingState, action: string, host: string, now: number): PacingState {
+  const { [host]: _req, ...requests } = state.requests;
+  const { [host]: site, ...sites } = state.sites;
+  switch (action) {
+    case "approveFast":
+      return { ...state, requests, sites: { ...sites, [host]: { level: "fast", setAt: iso(now) } } };
+    case "denyFast":
+      return { ...state, requests };
+    case "setNatural":
+      return { ...state, sites };
+    case "clearWall": {
+      const { [host]: _walls, ...walls } = state.walls;
+      return { ...state, walls, sites: site?.level === "careful" ? sites : state.sites };
+    }
+    default:
+      return state;
+  }
+}
+
+const RELAY_ACTIONS = new Set(["summary", "approveFast", "denyFast", "setNatural", "clearWall"]);
+
+/** One `pacing` message from the extension relay: apply the decision, then answer with the summary. */
+export function handleRelayPacing(
+  msg: Record<string, unknown>,
+  file: string,
+  normalize: (s: string) => string,
+  now = Date.now(),
+): { ok: true; summary: PacingSummary } | { ok: false; error: string } {
+  const action = String(msg["action"] ?? "");
+  if (!RELAY_ACTIONS.has(action)) return { ok: false, error: `INPUT_INVALID: unknown pacing action "${action.slice(0, 40)}"` };
+  try {
+    if (action === "summary") return { ok: true, summary: pacingSummary(loadPacing(file), now) };
+    const host = normalize(String(msg["host"] ?? ""));
+    return { ok: true, summary: pacingSummary(updatePacing(file, (s) => applyUserDecision(s, action, host, now), now), now) };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
 /** Hosts in this state that are careful right now (the cheap gate before a tab-host lookup). */
 export function hasCarefulHost(state: PacingState, now: number): boolean {
   return [...Object.keys(state.walls), ...Object.keys(state.sites)].some((h) => carefulInfo(state, h, now) !== undefined);

@@ -198,6 +198,9 @@ slow down: `pace careful <site> [hours]` and `pace natural <site>` (fast back to
 ends a careful window). `pace request-fast <site> [reason]` asks the user and changes nothing.
 No command, flag, environment variable, or MCP route sets `fast` or clears a wall; only the user
 can, from the extension dropdown.
+The dropdown shows a card per pending request (Allow / Deny), and Settings lists every site that
+is not natural (remove a fast level, clear a wall). Those clicks travel as `pacing` messages over
+the paired, authenticated relay connection; an older daemon or extension ignores them.
 
 One long-running process answers requests over a Unix socket. Every command starts the
 daemon if it isn't running. The daemon connects on the first call that needs a browser. It

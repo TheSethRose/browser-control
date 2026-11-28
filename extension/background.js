@@ -16,6 +16,7 @@ import {
   relayProofMessage,
   verifyHmacHex,
 } from "./lib/pairing.js";
+import { createPacingClient, isPopupSender } from "./lib/pacing.js";
 import { createSessionTabs, validSessionKey } from "./lib/session-tabs.js";
 import { DEFAULT_SETTINGS, SETTINGS_KEYS, normalizeSettings } from "./lib/settings.js";
 import { closeFault, firstAgentTab, statusNotice } from "./lib/status-notice.js";
@@ -1565,6 +1566,11 @@ async function handleRequest(msg) {
   }
 }
 
+// Pacing goes to the first ready daemon; the user's decisions ride this paired, authenticated socket only.
+const pacingClient = createPacingClient({
+  send: (obj) => sendJsonTo([...connections.values()].find((c) => c.state === "ready"), obj),
+});
+
 function sendJsonTo(entry, obj) {
   if (!entry?.ws || entry.ws.readyState !== WebSocket.OPEN) return false;
   const encoded = encodeMessage(obj);
@@ -1733,6 +1739,8 @@ async function openRelaySocket(port, versionInfo) {
       if (decoded.kind !== "message") return;
       msg = decoded.message;
     }
+
+    if (entry.state === "ready" && pacingClient.handle(msg)) return;
 
     if (entry.state === "ready" && msg.type === "req" && msg.id !== undefined) {
       const releaseBusy = tabBusy.hold(msg.params && msg.params.tabId !== undefined ? Number(msg.params.tabId) : undefined);
@@ -2016,6 +2024,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true, tabId: tab?.id ?? null });
     } else if (msg.type === "closeAgentTabs") {
       sendResponse({ ok: true, closed: await tabCleanup.closeAllAgentTabs() });
+    } else if (msg.type === "pacing") {
+      const fromPopup = isPopupSender(sender, chrome.runtime.getURL("popup.html"));
+      sendResponse(fromPopup ? { ok: true, summary: await pacingClient.request(msg.action, msg.host) } : { ok: false });
     } else if (msg.type === "detachAll") {
       await debuggerHub.detachAll();
       sendResponse({ ok: true });

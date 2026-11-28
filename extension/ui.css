@@ -113,4 +113,6 @@ code { display: block; padding: 10px 12px; border: 1px solid var(--border); bord
 .handoff { padding: 10px 12px; border-radius: var(--radius); border: 2px solid var(--primary); background: var(--accent-soft); }
 .handoff-title { display: flex; align-items: center; gap: 6px; font-weight: 650; color: var(--accent-text); }
 .handoff-msg { margin: 4px 0 10px; overflow-wrap: anywhere; }
+.actions { display: flex; gap: 6px; }
+.host { overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
