@@ -9,3 +9,7 @@ data/
 
 # v2 extension pairing secret (written by `extension setup`)
 extension/pairing.json
+
+# Claude Code local files
+.claude/settings.local.json
+.claude/worktrees/

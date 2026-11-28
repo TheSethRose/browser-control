@@ -1,4 +1,4 @@
-// Real-browser natural pacing check (PLAN.md Phase 6). Drives fixtures/pacing.html through the real wrapper and
+// Real-browser natural pacing check (docs/PLAN.md Phase 6). Drives fixtures/pacing.html through the real wrapper and
 // daemon, reads the page's own capture-phase event log back over attach-free eval, and checks the timeline
 // against the spec bounds in src/natural.ts. Called from run.ts once the extension is connected.
 

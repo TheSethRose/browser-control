@@ -2,7 +2,7 @@
 
 ## Workflow (read first)
 
-`main` is the only long-lived branch. The spec is [`PLAN.md`](PLAN.md); treat it as the contract.
+`main` is the only long-lived branch. The spec is [`docs/PLAN.md`](docs/PLAN.md); treat it as the contract.
 Section 3 is the parity checklist: no feature is removed. Section 9 lists the phases and their
 "Done when" gates; a phase ends at its gate.
 
@@ -26,7 +26,7 @@ typecheck, and tests on every PR into `main` and on every push to `main`.
 - Never commit or push straight to `main`. Never tag. Never publish a release.
 - Slice branches branch from the latest `main` and merge back by PR (squash) after CI and review
   pass. Delete the branch after the merge.
-- Remove no feature. The parity checklist in `PLAN.md` section 3 is the contract.
+- Remove no feature. The parity checklist in `docs/PLAN.md` section 3 is the contract.
 - No GPL code. Third-party MIT code keeps its notice in `LICENSE`.
 - Never commit `extension/pairing.json`, tokens, or relay secrets.
 
@@ -58,7 +58,7 @@ typecheck, and tests on every PR into `main` and on every push to `main`.
 - Each slice owns an explicit list of files, named in its brief and its PR description.
 - A slice edits only the files it owns. Two open slices never own the same file.
 - Slices that need the same file run in order: the second starts from `main` after the first merges.
-- Shared files (`package.json`, `bun.lock`, `capability.json`, `PLAN.md`, `AGENTS.md`,
+- Shared files (`package.json`, `bun.lock`, `capability.json`, `docs/PLAN.md`, `AGENTS.md`,
   `.agents/skills/browser-control/runtime/`) belong to one slice at a time. If you need a change
   in a file you don't own, say so in the PR instead of editing it.
 - After a merge into `main`, merge the new `main` into open slice branches (never force-push).

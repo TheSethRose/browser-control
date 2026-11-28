@@ -1,8 +1,8 @@
 # browser-control v2 — Rebuild Plan
 
-> **Where v2 lives:** the `v2` branch of `github.com/TheSethRose/browser-control` (branched from `main` at `7ee11c9`). Work happens in git worktrees; the v1 `main` checkout at `/Users/sethrose/Developer/tools/browser-control` is never edited.
-> v1 (`main`) stays untouched until Seth approves the cutover. Agents are using it.
-> **Status:** plan final, updated 2026-11-26 after auditing two other browser-agent projects against v1 `HEAD` `7ee11c9`. The extension is scaffolded and syntax-checked, not yet run in a browser. Phase 0 done 2026-11-26 (results in section 9). Next step is Phase 1.
+> **Status (2026-11-28):** v2 is built and merged. `main` is the only branch, and the cutover landed at `48e4319`.
+> Phases 0–6 are done. Most of this file is the build record. Section 3 (parity checklist) is still the contract.
+> v2.0.0 is not tagged yet. The Web Store build is still deferred.
 
 ---
 
@@ -102,8 +102,8 @@ Which tier each command uses:
 ### Repository layout
 
 ```text
-browser-control/   (v2 branch)
-├── PLAN.md
+browser-control/
+├── docs/                         # PLAN.md (this file), CAPTCHA-PLAN.md, history/
 ├── AGENTS.md, README.md, LICENSE (MIT + third-party MIT notice)
 ├── package.json, tsconfig.json, bunfig.toml, bun.lock
 ├── capability.json
@@ -470,7 +470,7 @@ To be upgraded/modularized in Phase 2: mutual HMAC + ECDH pairing (`lib/pairing.
 
 ---
 
-## 12. CAPTCHA solving (agent-native) — implemented on `feat/captcha-solve`
+## 12. CAPTCHA solving (agent-native) — Phase A merged
 
 **Goal:** CAPTCHAs are solved by the agent itself — vision + browser-control tools — locally, with **zero paid services**, as a deterministic extension of the existing `challenges.ts` detection pipeline.
 

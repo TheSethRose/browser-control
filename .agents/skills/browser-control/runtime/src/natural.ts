@@ -274,7 +274,7 @@ function distributeDelays(
 /**
  * Plan a natural curved pointer path from `from` (or synthesized interior start) to `to`.
  *
- * Bounds (from PLAN.md Phase 6):
+ * Bounds (from docs/PLAN.md Phase 6):
  * - Short-move bypass: distance < 3 px -> 1 direct move, 0 ms.
  * - Fitts-like duration: clamp(round((65 + 75 * log2(d / W_eff + 1)) * rand(0.85, 1.18)), 90, 460) ms,
  *   where W_eff = clamp(targetSize ?? 36, 16, 120).
@@ -523,7 +523,7 @@ const WHEEL_MAX_DURATION_MS = 650;
 /**
  * Plan 1–4 eased wheel flicks for scrolling by `deltaY` px.
  *
- * Bounds (from PLAN.md Phase 6):
+ * Bounds (from docs/PLAN.md Phase 6):
  * - 1–4 flicks of 280–680 px (or 1 flick of exact `deltaY` when |deltaY| < 280).
  * - Each flick has 4–12 cubic ease-out events spaced 15–19 ms apart whose deltas sum to the flick delta.
  * - Inter-flick pause 75–175 ms; total gesture duration <= 650 ms.
