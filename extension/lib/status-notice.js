@@ -10,13 +10,23 @@ export function closeFault(code, reason = "") {
 }
 
 /**
- * What the UI shows. Idle (no relay running) shows nothing.
- * Returns { kind: "fault", text, action } | { kind: "connected", text } | { kind: "none" }.
+ * What the status card shows. Idle (paired, no relay running) is calm grey "Ready", never a fault.
+ * Returns { kind: "fault", text, action } | { kind: "connected" | "idle", text, detail }.
  */
 export function statusNotice({ connected = false, hasToken = false, fault = "" } = {}) {
   if (!hasToken) return { kind: "fault", text: "Not paired", action: "pair" };
-  if (connected) return { kind: "connected", text: "Connected" };
+  if (connected) return { kind: "connected", text: "Connected", detail: "Browser relay is active" };
   if (fault === "version") return { kind: "fault", text: "Reload needed", action: "reload" };
   if (fault === "auth") return { kind: "fault", text: "Pairing rejected", action: "pair" };
-  return { kind: "none" };
+  return { kind: "idle", text: "Ready", detail: "Starts when an agent runs a command" };
+}
+
+/** The agent tab "View tabs" jumps to: the current window first, then tab-strip order. */
+export function firstAgentTab(tabs, isAgentTab, preferWindowId) {
+  const rank = (t) => (t.windowId === preferWindowId ? 0 : 1);
+  return (
+    tabs
+      .filter((t) => typeof t?.id === "number" && isAgentTab(t.id))
+      .sort((a, b) => rank(a) - rank(b) || (a.windowId ?? 0) - (b.windowId ?? 0) || (a.index ?? 0) - (b.index ?? 0))[0] ?? null
+  );
 }

@@ -9,7 +9,7 @@ import { AGENT_GROUPS_STORAGE_KEY, agentGroupTitleRe, createWindowGroups, findTa
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
 import { DEFAULT_SETTINGS, normalizeSettings, stripGroupCount } from "../extension/lib/settings.js";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
-import { closeFault, statusNotice } from "../extension/lib/status-notice.js";
+import { closeFault, firstAgentTab, statusNotice } from "../extension/lib/status-notice.js";
 import { createPageHelperHandler } from "../src/page-runner";
 
 type FakeTab = {
@@ -1435,13 +1435,36 @@ describe("background handoff lifecycle", () => {
 });
 
 describe("status notice", () => {
-  test("idle shows nothing; faults get short notices without ports or versions", () => {
-    expect(statusNotice({ connected: false, hasToken: true, fault: "" })).toEqual({ kind: "none" });
-    expect(statusNotice({ connected: true, hasToken: true })).toEqual({ kind: "connected", text: "Connected" });
+  test("idle is a calm Ready; faults get short notices without ports or versions", () => {
+    expect(statusNotice({ connected: false, hasToken: true, fault: "" })).toEqual({
+      kind: "idle",
+      text: "Ready",
+      detail: "Starts when an agent runs a command",
+    });
+    expect(statusNotice({ connected: true, hasToken: true })).toEqual({
+      kind: "connected",
+      text: "Connected",
+      detail: "Browser relay is active",
+    });
     expect(statusNotice({ hasToken: false })).toEqual({ kind: "fault", text: "Not paired", action: "pair" });
     expect(statusNotice({ hasToken: true, fault: "auth" })).toEqual({ kind: "fault", text: "Pairing rejected", action: "pair" });
     expect(statusNotice({ hasToken: true, fault: "version" })).toEqual({ kind: "fault", text: "Reload needed", action: "reload" });
     expect(statusNotice({ connected: true, hasToken: true, fault: "version" }).kind).toBe("connected");
+  });
+
+  test("View tabs picks the first agent tab, current window first", () => {
+    const tabs = [
+      { id: 1, windowId: 1, index: 0 },
+      { id: 2, windowId: 2, index: 0 },
+      { id: 3, windowId: 2, index: 4 },
+      { id: 4, windowId: 2, index: 2 },
+      { id: 5, windowId: 3, index: 1 },
+    ];
+    const agents = new Set([3, 4, 5]);
+    expect(firstAgentTab(tabs, (id: number) => agents.has(id), 2)?.id).toBe(4);
+    expect(firstAgentTab(tabs, (id: number) => agents.has(id), 3)?.id).toBe(5);
+    expect(firstAgentTab(tabs, (id: number) => agents.has(id), 1)?.id).toBe(4);
+    expect(firstAgentTab(tabs, () => false, 1)).toBeNull();
   });
 
   test("relay close codes map to faults", () => {

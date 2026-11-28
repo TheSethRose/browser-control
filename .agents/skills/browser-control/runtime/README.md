@@ -276,8 +276,8 @@ On extension tabs:
 - Clicks, typing, hover, uploads and DevTools commands attach the debugger. It detaches after
   30 seconds idle.
 - Agent tabs open in the background and don't steal focus. They can sit in a collapsed
-  `Agents · N` tab group. You can rename or recolour it in the settings page or in Chrome
-  itself; the extension keeps your choice.
+  `Agents · N` tab group. You can rename or recolour it in the extension's Settings or in
+  Chrome itself; the extension keeps your choice.
 - `handoff <message>` shows a "Your turn" card in the tab and waits for you to click Continue.
   Use it for logins, 2FA, CAPTCHAs and payments.
 - `solve_captcha` reports what a challenge on the page looks like (vendor, widget type hint,
@@ -291,15 +291,17 @@ On extension tabs:
   free. Otherwise it opens a new one. `nav --new-tab` always opens a new tab.
 - `nav --browser <slug>` picks a browser when more than one is connected.
   `extension browsers` lists the slugs.
-- The extension's settings page (right-click the toolbar icon, then **Options**) holds agent
-  access (`All tabs` or `Only tabs I share`), the tab group name, colour and auto-collapse,
-  idle cleanup, muting, **Close agent tabs**, **Detach debugger**, **Reconnect**, and manual
-  pairing. It opens by itself on first install when the extension isn't paired yet.
-- Clicking the toolbar icon opens the settings page. In `Only tabs I share`, it shares or
-  stops sharing the current tab instead, and shared tabs show an `ON` badge. A small popup
-  appears only when you must act: a "Your turn" handoff, or a fault (`Not paired`,
-  `Pairing rejected`, or `Reload needed` with a **Reload extension** button). While no daemon
-  is running, the extension shows nothing.
+- Clicking the toolbar icon opens the Browser Control popup. Its main view shows the status
+  (`Connected`, `Ready` while no daemon is running, or a fault: `Not paired`,
+  `Pairing rejected`, or `Reload needed` with a **Reload extension** button), a "Your turn"
+  card when a handoff is waiting, agent access (`All tabs` or `Shared tabs only`), the agent
+  tab group with **View tabs**, and **Close agent tabs**. In `Shared tabs only`,
+  **Share this tab** / **Stop sharing this tab** works on the current tab, and shared tabs
+  show an `ON` badge.
+- The gear opens Settings: group agent tabs, group name, colour and auto-collapse, idle
+  cleanup, and muting. **Connection details** holds manual pairing (port and relay token),
+  **Reconnect**, and **Detach debugger**. Right-click the icon, then **Options**, opens the
+  same panel in a tab. On first install, before pairing, it opens on the Connection view.
 
 The `extension` command manages the link: `extension setup [extensionDir]`,
 `extension status`, `extension browsers`, `extension diagnostics`, `extension enable` (clears

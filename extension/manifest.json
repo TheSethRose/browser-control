@@ -30,13 +30,14 @@
   },
   "action": {
     "default_title": "Browser Control Companion",
+    "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/state-off-16.png",
       "32": "icons/state-off-32.png"
     }
   },
   "options_ui": {
-    "page": "settings.html",
+    "page": "popup.html",
     "open_in_tab": true
   }
 }

@@ -18,7 +18,7 @@ import {
 } from "./lib/pairing.js";
 import { createSessionTabs, validSessionKey } from "./lib/session-tabs.js";
 import { DEFAULT_SETTINGS, SETTINGS_KEYS, normalizeSettings } from "./lib/settings.js";
-import { closeFault, statusNotice } from "./lib/status-notice.js";
+import { closeFault, firstAgentTab, statusNotice } from "./lib/status-notice.js";
 import { createTabBusy } from "./lib/tab-busy.js";
 import { createTabCleanup } from "./lib/tab-cleanup.js";
 import { createWindowGroups, normalizeNavigateUrl } from "./lib/window-groups.js";
@@ -260,18 +260,14 @@ function actionTitle(state, notice) {
     const attached = debuggerHub.size();
     return `Browser Control: debugger on ${attached} tab${attached === 1 ? "" : "s"}`;
   }
-  const click = config.mode === "lent" ? "click to share or stop sharing this tab" : "click for settings";
-  return `Browser Control${state === "on" ? " (connected)" : ""}: ${click}`;
+  return state === "on" ? "Browser Control (connected)" : "Browser Control";
 }
 
-// The toolbar click toggles sharing or opens settings; a popup only appears when the user must act.
 function updateBadge() {
   const state = currentActionState();
   const notice = currentNotice();
-  const popup = state === "handoff" || notice.kind === "fault" ? "popup.html" : "";
   try {
     chrome.action.setTitle?.({ title: actionTitle(state, notice) })?.catch?.(() => {});
-    chrome.action.setPopup?.({ popup })?.catch?.(() => {});
   } catch {
     /* ignore */
   }
@@ -1947,16 +1943,6 @@ try {
 }
 tabSetsReady.then(() => lentTabs.forEach(setLentBadge)).catch(() => {});
 
-chrome.action?.onClicked?.addListener((tab) => {
-  (async () => {
-    await tabSetsReady;
-    const stored = await chrome.storage.local.get(["mode"]);
-    config.mode = stored.mode === "lent" ? "lent" : "all";
-    if (config.mode === "lent" && typeof tab?.id === "number") await toggleLend(tab.id);
-    else await chrome.runtime.openOptionsPage();
-  })().catch(() => {});
-});
-
 // Chrome reports a rename on every keystroke; act once the user has stopped typing.
 const groupEditTimers = new Map();
 chrome.tabGroups?.onUpdated?.addListener((group) => {
@@ -1970,7 +1956,7 @@ chrome.tabGroups?.onUpdated?.addListener((group) => {
   );
 });
 
-// Settings page, popup, and content-overlay messages.
+// Popup and content-overlay messages.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     await tabSetsReady;
@@ -2001,6 +1987,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         attachedCount: debuggerHub.size(),
         activeTabId: activeId,
         activeTabLent: typeof activeId === "number" ? lentTabs.has(activeId) : false,
+        agentTabCount: agentTabs.size,
         settings: { ...settings },
         handoffs: activeHandoffs,
         notice: currentNotice(),
@@ -2022,6 +2009,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse(res);
     } else if (msg.type === "toggleLend" && typeof msg.tabId === "number") {
       sendResponse({ ok: true, lent: await toggleLend(msg.tabId) });
+    } else if (msg.type === "viewAgentTabs") {
+      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tab = firstAgentTab(await chrome.tabs.query({}), (id) => agentTabs.has(id), activeTab?.windowId);
+      if (tab) await windowGroups.expandGroupForTab(tab.id);
+      sendResponse({ ok: true, tabId: tab?.id ?? null });
     } else if (msg.type === "closeAgentTabs") {
       sendResponse({ ok: true, closed: await tabCleanup.closeAllAgentTabs() });
     } else if (msg.type === "detachAll") {
@@ -2065,7 +2057,7 @@ chrome.runtime.onInstalled.addListener((details) => {
     if (details?.reason !== "install") return;
     // A scan already in flight returns early, so read the token directly.
     await loadConfig();
-    if (!config.token) await chrome.runtime.openOptionsPage();
+    if (!config.token) await chrome.tabs.create({ url: chrome.runtime.getURL("popup.html#connection") });
   })().catch(() => {});
 });
 scanAndConnect().catch(() => {});

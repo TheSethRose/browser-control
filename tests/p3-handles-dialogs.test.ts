@@ -1697,7 +1697,7 @@ describe("background.js resolveBcNode & runBcSilent review fixes (S1, S3, S6, S7
       }, "https://app.test/next"),
     });
     await withBackgroundModule("n5-unshared-rerun", env.fullChrome, async (bg) => {
-      await expect(bg.runBcSilent(7, [{ kind: "href" }], { timeoutMs: 5_000 })).rejects.toThrow(/icon on that tab to share it/);
+      await expect(bg.runBcSilent(7, [{ kind: "href" }], { timeoutMs: 5_000 })).rejects.toThrow(/icon on that tab and choose "Share this tab"/);
       expect(mainRuns(env).length).toBe(1);
     });
   });
@@ -1863,7 +1863,7 @@ describe("background.js resolveBcNode & runBcSilent review fixes (S1, S3, S6, S7
   test("F1: non-shared tab refusal uses exact share wording across background.js and debugger-hub.js", async () => {
     const env = makeBackgroundChrome({});
     const expected =
-      "REFUSED: tab 7 isn't shared with Browser Control. Click the Browser Control icon on that tab to share it.";
+      'REFUSED: tab 7 isn\'t shared with Browser Control. Click the Browser Control icon on that tab and choose "Share this tab".';
     await withBackgroundModule("f1-share-wording", env.fullChrome, async (bg) => {
       await env.sendRuntimeMessage({ type: "setMode", mode: "lent" });
       await expect(bg.runBcSilent(7, [{ kind: "href" }])).rejects.toThrow(expected);
@@ -1876,25 +1876,34 @@ describe("background.js resolveBcNode & runBcSilent review fixes (S1, S3, S6, S7
     await expect(hub.ensureAttached(7)).rejects.toThrow(expected);
   });
 
-  test("toolbar click opens settings in All tabs and toggles sharing with an ON badge in Only tabs I share", async () => {
-    const env = makeBackgroundChrome({});
-    await withBackgroundModule("toolbar-click", env.fullChrome, async () => {
-      const status = (await env.sendRuntimeMessage({ type: "status" })) as { notice: { text: string } };
+  test("toolbar opens the popup: no click handler, Share this tab sets an ON badge, View tabs opens agent tabs", async () => {
+    const env = makeBackgroundChrome({
+      tabs: [
+        { id: 7, windowId: 1, url: "https://app.test", active: true, groupId: -1 },
+        { id: 8, windowId: 1, url: "https://agent.test", active: false, groupId: -1 },
+      ],
+    });
+    await withBackgroundModule("toolbar-popup", env.fullChrome, async (bg) => {
+      type Status = { notice: { text: string }; agentTabCount: number };
+      const status = (await env.sendRuntimeMessage({ type: "status" })) as Status;
       expect(status.notice.text).toBe("Not paired");
-      expect(env.actionCalls.filter((c) => c.api === "setPopup").at(-1)?.d).toEqual({ popup: "popup.html" });
-
+      expect(status.agentTabCount).toBe(0);
+      expect(env.actionCalls.some((c) => c.api === "setPopup")).toBe(false);
       env.clickAction(7);
       await Bun.sleep(20);
-      expect(env.optionsOpened()).toBe(1);
+      expect(env.optionsOpened()).toBe(0);
+
+      expect(await env.sendRuntimeMessage({ type: "viewAgentTabs" })).toEqual({ ok: true, tabId: null });
+      bg.agentTabs.add(8);
+      expect(((await env.sendRuntimeMessage({ type: "status" })) as Status).agentTabCount).toBe(1);
+      expect(await env.sendRuntimeMessage({ type: "viewAgentTabs" })).toEqual({ ok: true, tabId: 8 });
+      expect(env.calls.some((c) => c.api === "tabs.update" && c.args[0] === 8)).toBe(true);
 
       await env.sendRuntimeMessage({ type: "setMode", mode: "lent" });
-      env.clickAction(7);
-      await Bun.sleep(20);
+      await env.sendRuntimeMessage({ type: "toggleLend", tabId: 7 });
       expect(env.actionCalls.filter((c) => c.api === "setBadgeText").at(-1)?.d).toEqual({ tabId: 7, text: "ON" });
-      env.clickAction(7);
-      await Bun.sleep(20);
+      await env.sendRuntimeMessage({ type: "toggleLend", tabId: 7 });
       expect(env.actionCalls.filter((c) => c.api === "setBadgeText").at(-1)?.d).toEqual({ tabId: 7, text: "" });
-      expect(env.optionsOpened()).toBe(1);
     });
   });
 

@@ -2,37 +2,143 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Browser Control</title>
   <link rel="stylesheet" href="ui.css" />
-  <style>
-    body { padding: 14px; width: 280px; display: grid; gap: 12px; }
-    .foot { display: flex; justify-content: flex-end; font-size: 12px; }
-  </style>
 </head>
 <body>
-  <header>
-    <svg class="mark" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="15" rx="2.5"/><path d="M3 8.5h18"/><path d="M12 12l6 2.2-2.6 1-1 2.6z" fill="currentColor"/></svg>
-    <h1>Browser Control</h1>
-  </header>
+  <main id="viewMain" class="view">
+    <header class="bar">
+      <svg class="mark" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="15" rx="2.5"/><path d="M3 8.5h18"/><path d="M12 12l6 2.2-2.6 1-1 2.6z" fill="currentColor"/></svg>
+      <h1>Browser Control</h1>
+      <button id="toSettings" class="icon" aria-label="Settings" title="Settings">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
+    </header>
 
-  <section id="handoffBox" class="handoff" aria-live="polite" hidden>
-    <div class="handoff-title">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0v5"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8a8 8 0 0 0 16 0v-2a2 2 0 0 0-4 0"/></svg>
-      Your turn
+    <section id="handoffBox" class="handoff" aria-live="polite" hidden>
+      <div class="handoff-title">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0v5"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8a8 8 0 0 0 16 0v-2a2 2 0 0 0-4 0"/></svg>
+        Your turn
+      </div>
+      <p id="handoffMsg" class="handoff-msg"></p>
+      <button id="handoffDoneBtn" class="primary wide">
+        Continue
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+      </button>
+    </section>
+
+    <div class="status-slot">
+      <div id="status" class="card" role="status">
+        <span id="statusDot" class="dot"></span>
+        <div class="grow">
+          <div id="statusText" class="title">Ready</div>
+          <p id="statusDetail" class="sub"></p>
+        </div>
+        <button id="reloadBtn" hidden>Reload extension</button>
+        <button id="pairLink" class="link" hidden>Connection ›</button>
+      </div>
     </div>
-    <p id="handoffMsg" class="handoff-msg"></p>
-    <button id="handoffDoneBtn" class="primary wide">
-      Continue
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
-    </button>
-  </section>
 
-  <div id="notice" class="notice" role="status" hidden>
-    <span id="noticeText"></span>
-    <button id="reloadBtn" hidden>Reload extension</button>
-  </div>
+    <section>
+      <p class="label" id="accessLabel">Agent access</p>
+      <div class="segmented" role="group" aria-labelledby="accessLabel">
+        <button id="modeAll" aria-pressed="false">All tabs</button>
+        <button id="modeLent" aria-pressed="false">Shared tabs only</button>
+      </div>
+      <p id="accessHint" class="hint"></p>
+      <button id="lendBtn" class="wide" hidden>Share this tab</button>
+    </section>
 
-  <div class="foot"><a id="settingsLink" href="settings.html" target="_blank">Settings</a></div>
-  <script src="popup.js"></script>
+    <section>
+      <p class="label">Agent tabs</p>
+      <div class="card">
+        <span id="groupDot" class="dot"></span>
+        <div class="grow">
+          <div id="groupLabel" class="title">Agents</div>
+          <p id="tabCount" class="sub">No open tabs</p>
+        </div>
+        <button id="viewTabsBtn" class="link" hidden>View tabs</button>
+      </div>
+      <button id="closeTabsBtn" class="danger wide" disabled>Close agent tabs</button>
+    </section>
+
+    <footer><button id="toConnection" class="link muted">Connection details ›</button></footer>
+  </main>
+
+  <main id="viewSettings" class="view" hidden>
+    <header class="bar">
+      <button class="icon back" aria-label="Back" title="Back"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></button>
+      <h1>Settings</h1>
+    </header>
+
+    <section>
+      <p class="label">Tab organization</p>
+      <div class="rows">
+        <div class="row"><label for="groupTabs">Group agent tabs</label><input id="groupTabs" class="switch" type="checkbox" role="switch" /></div>
+        <div class="row grouped"><label for="groupName">Group name</label><input id="groupName" type="text" maxlength="40" /></div>
+        <div class="row grouped"><span id="colorLabel">Group color</span><div id="swatches" class="swatches" role="radiogroup" aria-labelledby="colorLabel"></div></div>
+        <div class="row grouped"><label for="autoCollapse">Auto-collapse group</label><input id="autoCollapse" class="switch" type="checkbox" role="switch" /></div>
+      </div>
+    </section>
+
+    <section>
+      <p class="label">Tab behavior</p>
+      <div class="rows">
+        <div class="row">
+          <label for="idleCleanup">Close idle tabs after</label>
+          <select id="idleCleanup">
+            <option value="15">15 min</option>
+            <option value="30">30 min</option>
+            <option value="60">60 min</option>
+            <option value="120">2 hours</option>
+            <option value="0">Never</option>
+          </select>
+        </div>
+        <div class="row"><label for="muteAgentTabs">Mute agent tabs</label><input id="muteAgentTabs" class="switch" type="checkbox" role="switch" /></div>
+      </div>
+    </section>
+
+    <button id="toConnection2" class="nav">Connection &amp; advanced<span class="chev" aria-hidden="true">›</span></button>
+  </main>
+
+  <main id="viewConnection" class="view" hidden>
+    <header class="bar">
+      <button class="icon back" aria-label="Back" title="Back"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 12H5M11 18l-6-6 6-6"/></svg></button>
+      <h1>Connection</h1>
+    </header>
+
+    <div class="status-slot"></div>
+
+    <section>
+      <p class="label">Pairing</p>
+      <code id="setupCmd" hidden>browser-control-daemon extension setup</code>
+      <div class="field">
+        <label for="portInput">Port</label>
+        <input id="portInput" type="number" placeholder="49222" />
+      </div>
+      <div class="field">
+        <label for="tokenInput">Relay token</label>
+        <div class="secret">
+          <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" />
+          <button id="eyeBtn" class="icon" aria-label="Show token" aria-pressed="false" title="Show token"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
+        </div>
+      </div>
+      <button id="pairBtn" class="primary wide">Save &amp; Connect</button>
+    </section>
+
+    <section>
+      <p class="label">Troubleshooting</p>
+      <button id="reconnectBtn" class="nav">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 12A9 9 0 0 1 18.5 5.8L21 8"/><path d="M21 3v5h-5M3 21v-5h5"/></svg>
+        Reconnect<span class="chev" aria-hidden="true">›</span>
+      </button>
+      <button id="detachBtn" class="nav">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0zM12 17v4"/></svg>
+        Detach debugger<span class="chev" aria-hidden="true">›</span>
+      </button>
+    </section>
+  </main>
+  <script type="module" src="popup.js"></script>
 </body>
 </html>
