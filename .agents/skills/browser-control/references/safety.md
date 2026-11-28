@@ -11,7 +11,7 @@ This skill drives the user's real, signed-in browser. Actions land on their real
 
 - **Stop on warning signs:** HTTP 429, rate-limit messages, sign-out or re-auth prompts, repeated failures, a `# WALL:` line from `snap`, or a change you didn't make.
 - **CAPTCHA and account checkpoints:** capture the visible state and hand control back to the user:
-  - Run `$BCD handoff '<one sentence: what the user needs to do>'`. On an extension tab it expands the `Agents · N` group, brings the tab forward, and shows a "Your turn" card with your message. Password managers work normally while it waits. The command returns when the user clicks **Continue** (or after `--timeout <s>`, default 10 minutes). Then `snap` again, since the page has changed. In `script`, use `await page.handoff('<message>')`.
+  - Run `$BCD handoff '<one sentence: what the user needs to do>'`. On an extension tab it expands the agent tab group, brings the tab forward, and shows a "Your turn" card with your message. Password managers work normally while it waits. The command returns when the user clicks **Continue** (or after `--timeout <s>`, default 10 minutes). Then `snap` again, since the page has changed. In `script`, use `await page.handoff('<message>')`.
   - On a DevTools tab without `handoff`: bring the tab to the front (`Target.activateTarget`), say in one sentence what they need to do, and wait for them to say they're done. Don't read the page or act while they work. Then `snap` again, since the page has changed.
   - Never solve or bypass a challenge.
 

@@ -1,0 +1,39 @@
+export const GROUP_COLORS = ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"];
+export const GROUP_NAME_MAX = 40;
+
+export const DEFAULT_SETTINGS = {
+  tabGroupMode: "shared", // "shared" | "none"
+  groupName: "Agents",
+  groupColor: "blue",
+  autoCollapse: true,
+  idleCleanupMinutes: 30, // 0 = Never
+  muteAgentTabs: false,
+};
+
+export const SETTINGS_KEYS = Object.keys(DEFAULT_SETTINGS);
+
+/** `Research · 3` -> `Research`. */
+export function stripGroupCount(title) {
+  return String(title ?? "").replace(/\s*·\s*\d+\s*$/, "").trim();
+}
+
+export function normalizeGroupName(raw) {
+  const name = stripGroupCount(raw).slice(0, GROUP_NAME_MAX).trim();
+  return name || DEFAULT_SETTINGS.groupName;
+}
+
+export function normalizeSettings(raw = {}) {
+  const tabGroupMode = raw.tabGroupMode === "none" ? "none" : "shared";
+  const groupName = normalizeGroupName(raw.groupName);
+  const groupColor = GROUP_COLORS.includes(raw.groupColor) ? raw.groupColor : DEFAULT_SETTINGS.groupColor;
+  const autoCollapse = raw.autoCollapse !== false;
+  const rawIdle = raw.idleCleanupMinutes;
+  const idleCleanupMinutes =
+    rawIdle === 0 || rawIdle === "0" || rawIdle === "never" || rawIdle === null
+      ? 0
+      : Number.isFinite(Number(rawIdle)) && Number(rawIdle) > 0
+        ? Number(rawIdle)
+        : DEFAULT_SETTINGS.idleCleanupMinutes;
+  const muteAgentTabs = raw.muteAgentTabs === true;
+  return { tabGroupMode, groupName, groupColor, autoCollapse, idleCleanupMinutes, muteAgentTabs };
+}

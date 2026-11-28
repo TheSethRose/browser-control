@@ -132,6 +132,11 @@ export async function sweepIdleAgentTabs({
   return closed;
 }
 
+/** Agent tabs "Close agent tabs" may close: never a tab the user shared or one in a handoff. */
+export function selectAgentTabsToClose({ agentTabs, lentTabs = new Set(), isTabInHandoff = () => false }) {
+  return [...agentTabs].filter((tabId) => !lentTabs.has(tabId) && !isTabInHandoff(tabId));
+}
+
 /**
  * Stateful tab-cleanup coordinator tracking `lastUsedAt`, `keepOpenTabs`, safe closes,
  * idle sweeps, session persistence across SW restarts, and uniform `onRemoved` / `onReplaced` purging.
@@ -287,6 +292,13 @@ export function createTabCleanup({
     return purge(removedTabId);
   }
 
+  async function closeOne(tabId, opts) {
+    if (onCloseTab) return onCloseTab(tabId, opts);
+    const res = await closeSafely(tabId, opts);
+    if (res.closed) purge(tabId);
+    return res;
+  }
+
   async function runIdleSweep(now = Date.now()) {
     await stateReady;
     const settings = getSettings();
@@ -296,14 +308,24 @@ export function createTabCleanup({
       lastUsedAt,
       idleCleanupMinutes: settings.idleCleanupMinutes,
       isTabInHandoff,
-      closeTab: async (tabId, opts) => {
-        if (onCloseTab) return onCloseTab(tabId, opts);
-        const res = await closeSafely(tabId, opts);
-        if (res.closed) purge(tabId);
-        return res;
-      },
+      closeTab: closeOne,
       now,
     });
+  }
+
+  async function closeAllAgentTabs() {
+    await stateReady;
+    const closed = [];
+    for (const tabId of selectAgentTabsToClose({ agentTabs, lentTabs, isTabInHandoff })) {
+      const stillClosable = () => agentTabs.has(tabId) && !lentTabs?.has(tabId) && !isTabInHandoff(tabId);
+      try {
+        const res = await closeOne(tabId, { onlyIf: stillClosable });
+        if (res?.closed !== false) closed.push(tabId);
+      } catch {
+        /* tab may already be closed */
+      }
+    }
+    return closed;
   }
 
   return {
@@ -321,5 +343,6 @@ export function createTabCleanup({
     handleTabRemoved,
     handleTabReplaced,
     runIdleSweep,
+    closeAllAgentTabs,
   };
 }

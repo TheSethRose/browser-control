@@ -33,7 +33,10 @@
     "default_icon": {
       "16": "icons/state-off-16.png",
       "32": "icons/state-off-32.png"
-    },
-    "default_popup": "popup.html"
+    }
+  },
+  "options_ui": {
+    "page": "settings.html",
+    "open_in_tab": true
   }
 }

@@ -17,6 +17,8 @@ import {
   verifyHmacHex,
 } from "./lib/pairing.js";
 import { createSessionTabs, validSessionKey } from "./lib/session-tabs.js";
+import { DEFAULT_SETTINGS, SETTINGS_KEYS, normalizeSettings } from "./lib/settings.js";
+import { closeFault, statusNotice } from "./lib/status-notice.js";
 import { createTabBusy } from "./lib/tab-busy.js";
 import { createTabCleanup } from "./lib/tab-cleanup.js";
 import { createWindowGroups, normalizeNavigateUrl } from "./lib/window-groups.js";
@@ -38,16 +40,11 @@ const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_IDLE_CAP_MS = 15_000;
 const WAITING = "Waiting for relay";
 
-const DEFAULT_SETTINGS = {
-  tabGroupMode: "shared", // "shared" | "none"
-  autoCollapse: true,
-  idleCleanupMinutes: 30, // 0 = Never
-  muteAgentTabs: false,
-};
-
 let config = { port: DEFAULT_PORT, token: "", mode: "all" }; // mode: "all" | "lent"
 let settings = { ...DEFAULT_SETTINGS };
 let lastError = "";
+let fault = ""; // "" | "auth" | "version", see lib/status-notice.js
+let configLoaded = false;
 const lentTabs = new Set();
 const agentTabs = new Set();
 const handoffTabs = new Map(); // tabId -> { handoffId, message, origin, notifId }
@@ -115,20 +112,6 @@ function isBlockedCdp(method) {
   return method === "Browser.close" || /^[A-Za-z0-9_]+\.crash/i.test(String(method || ""));
 }
 
-function normalizeSettings(raw = {}) {
-  const tabGroupMode = raw.tabGroupMode === "none" ? "none" : "shared";
-  const autoCollapse = raw.autoCollapse !== false;
-  const rawIdle = raw.idleCleanupMinutes;
-  const idleCleanupMinutes =
-    rawIdle === 0 || rawIdle === "0" || rawIdle === "never" || rawIdle === null
-      ? 0
-      : Number.isFinite(Number(rawIdle)) && Number(rawIdle) > 0
-        ? Number(rawIdle)
-        : DEFAULT_SETTINGS.idleCleanupMinutes;
-  const muteAgentTabs = raw.muteAgentTabs === true;
-  return { tabGroupMode, autoCollapse, idleCleanupMinutes, muteAgentTabs };
-}
-
 function scheduleIdleSweepTimer() {
   if (idleSweepTimer) {
     clearInterval(idleSweepTimer);
@@ -145,15 +128,7 @@ function scheduleIdleSweepTimer() {
 }
 
 async function loadConfig() {
-  const stored = await chrome.storage.local.get([
-    "port",
-    "token",
-    "mode",
-    "tabGroupMode",
-    "autoCollapse",
-    "idleCleanupMinutes",
-    "muteAgentTabs",
-  ]);
+  const stored = await chrome.storage.local.get(["port", "token", "mode", ...SETTINGS_KEYS]);
   let fileCfg = null;
   try {
     const resp = await fetch(chrome.runtime.getURL("pairing.json"));
@@ -168,6 +143,7 @@ async function loadConfig() {
     mode: stored.mode === "lent" ? "lent" : "all",
   };
   settings = normalizeSettings(stored);
+  configLoaded = true;
   scheduleIdleSweepTimer();
   return config;
 }
@@ -272,17 +248,30 @@ function currentActionState() {
   return isAnyConnected() ? "on" : "off";
 }
 
+function currentNotice() {
+  if (!configLoaded) return { kind: "none" };
+  return statusNotice({ connected: isAnyConnected(), hasToken: Boolean(config.token), fault });
+}
+
+function actionTitle(state, notice) {
+  if (state === "handoff") return "Browser Control: your turn";
+  if (notice.kind === "fault") return `Browser Control: ${notice.text}`;
+  if (state === "attached") {
+    const attached = debuggerHub.size();
+    return `Browser Control: debugger on ${attached} tab${attached === 1 ? "" : "s"}`;
+  }
+  const click = config.mode === "lent" ? "click to share or stop sharing this tab" : "click for settings";
+  return `Browser Control${state === "on" ? " (connected)" : ""}: ${click}`;
+}
+
+// The toolbar click toggles sharing or opens settings; a popup only appears when the user must act.
 function updateBadge() {
   const state = currentActionState();
-  const attached = debuggerHub.size();
-  const title = {
-    handoff: "Browser Control: your turn",
-    attached: `Browser Control: debugger on ${attached} tab${attached === 1 ? "" : "s"}`,
-    on: "Browser Control: connected",
-    off: "Browser Control: not connected",
-  }[state];
+  const notice = currentNotice();
+  const popup = state === "handoff" || notice.kind === "fault" ? "popup.html" : "";
   try {
-    chrome.action.setTitle?.({ title })?.catch?.(() => {});
+    chrome.action.setTitle?.({ title: actionTitle(state, notice) })?.catch?.(() => {});
+    chrome.action.setPopup?.({ popup })?.catch?.(() => {});
   } catch {
     /* ignore */
   }
@@ -354,6 +343,10 @@ const windowGroups = createWindowGroups({
         conn.touchedTabs.add(tabId);
       }
     }
+  },
+  onUserEditGroup: async (patch) => {
+    settings = normalizeSettings({ ...settings, ...patch });
+    await chrome.storage.local.set({ groupName: settings.groupName, groupColor: settings.groupColor });
   },
   onPopupAdoptedEvent: ({ openerTabId, tabId, url }) => {
     broadcastEventToTouched(openerTabId, {
@@ -1559,6 +1552,7 @@ async function handleRequest(msg) {
         mode: config.mode,
         settings: { ...settings },
         lastError,
+        fault,
         connections: [...connections.values()].map((c) => ({
           port: c.port,
           state: c.state,
@@ -1695,6 +1689,7 @@ async function openRelaySocket(port, versionInfo) {
       );
       if (!validRelay) {
         lastError = `Relay auth failed on port ${port}`;
+        fault = "auth";
         ws.close(4006, "invalid relay proof");
         return;
       }
@@ -1716,6 +1711,7 @@ async function openRelaySocket(port, versionInfo) {
       entry.state = "ready";
       if (msg.instanceId) entry.instanceId = msg.instanceId;
       lastError = "";
+      fault = "";
       backoffMs = BACKOFF_MIN_MS;
       updateBadge();
       if (entry.keepaliveTimer) clearInterval(entry.keepaliveTimer);
@@ -1775,6 +1771,7 @@ async function openRelaySocket(port, versionInfo) {
     }
     if (!isAnyConnected()) {
       lastError = ev.reason && ev.code !== 1000 && ev.code !== 1001 ? ev.reason : WAITING;
+      fault = closeFault(ev.code, ev.reason) || fault;
       scheduleScan(nextBackoff());
     }
     updateBadge();
@@ -1908,7 +1905,7 @@ if (chrome.storage?.onChanged) {
     if (areaName !== "local") return;
     let touched = false;
     const merged = { ...settings };
-    for (const key of ["tabGroupMode", "autoCollapse", "idleCleanupMinutes", "muteAgentTabs"]) {
+    for (const key of SETTINGS_KEYS) {
       if (key in changes) {
         merged[key] = changes[key].newValue;
         touched = true;
@@ -1917,11 +1914,54 @@ if (chrome.storage?.onChanged) {
     if (touched) {
       settings = normalizeSettings(merged);
       scheduleIdleSweepTimer();
+      if ("groupName" in changes || "groupColor" in changes) windowGroups.refreshAllAgentGroups().catch(() => {});
     }
   });
 }
 
-// Popup and content-overlay messages.
+function setLentBadge(tabId) {
+  const text = config.mode === "lent" && lentTabs.has(tabId) ? "ON" : "";
+  try {
+    chrome.action.setBadgeText?.({ tabId, text })?.catch?.(() => {});
+  } catch {
+    /* tab may be gone */
+  }
+}
+
+async function toggleLend(tabId) {
+  if (lentTabs.has(tabId)) {
+    lentTabs.delete(tabId);
+    await debuggerHub.detachTab(tabId);
+  } else {
+    lentTabs.add(tabId);
+  }
+  await saveTabSets();
+  setLentBadge(tabId);
+  return lentTabs.has(tabId);
+}
+
+try {
+  chrome.action.setBadgeBackgroundColor?.({ color: "#2563eb" })?.catch?.(() => {});
+} catch {
+  /* ignore */
+}
+tabSetsReady.then(() => lentTabs.forEach(setLentBadge)).catch(() => {});
+
+chrome.action?.onClicked?.addListener((tab) => {
+  (async () => {
+    await tabSetsReady;
+    const stored = await chrome.storage.local.get(["mode"]);
+    config.mode = stored.mode === "lent" ? "lent" : "all";
+    if (config.mode === "lent" && typeof tab?.id === "number") await toggleLend(tab.id);
+    else await chrome.runtime.openOptionsPage();
+  })().catch(() => {});
+});
+
+chrome.tabGroups?.onUpdated?.addListener((group) => {
+  windowGroups.handleGroupUpdated(group).catch(() => {});
+});
+
+// Settings page, popup, and content-overlay messages.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     await tabSetsReady;
@@ -1954,10 +1994,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         activeTabLent: typeof activeId === "number" ? lentTabs.has(activeId) : false,
         settings: { ...settings },
         handoffs: activeHandoffs,
+        notice: currentNotice(),
       });
     } else if (msg.type === "setMode") {
       config.mode = msg.mode === "lent" ? "lent" : "all";
       await chrome.storage.local.set({ mode: config.mode });
+      lentTabs.forEach(setLentBadge);
+      updateBadge();
       sendResponse({ ok: true, mode: config.mode });
     } else if (msg.type === "setSettings") {
       settings = normalizeSettings({ ...settings, ...(msg.settings || {}) });
@@ -1969,24 +2012,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const res = await completeHandoff(msg.tabId, typeof msg.handoffId === "string" ? msg.handoffId : "");
       sendResponse(res);
     } else if (msg.type === "toggleLend" && typeof msg.tabId === "number") {
-      if (lentTabs.has(msg.tabId)) {
-        lentTabs.delete(msg.tabId);
-        await debuggerHub.detachTab(msg.tabId);
-      } else {
-        lentTabs.add(msg.tabId);
-      }
-      await saveTabSets();
-      sendResponse({ ok: true, lent: lentTabs.has(msg.tabId) });
+      sendResponse({ ok: true, lent: await toggleLend(msg.tabId) });
+    } else if (msg.type === "closeAgentTabs") {
+      sendResponse({ ok: true, closed: await tabCleanup.closeAllAgentTabs() });
     } else if (msg.type === "detachAll") {
       await debuggerHub.detachAll();
       sendResponse({ ok: true });
     } else if (msg.type === "pair") {
       await chrome.storage.local.set({ port: Number(msg.port || DEFAULT_PORT), token: String(msg.token || "").trim() });
+      fault = "";
       closeAllConnections();
       backoffMs = BACKOFF_MIN_MS;
       await scanAndConnect();
       sendResponse({ ok: true });
     } else if (msg.type === "reconnect") {
+      fault = "";
       closeAllConnections();
       backoffMs = BACKOFF_MIN_MS;
       await scanAndConnect();
@@ -2010,5 +2050,13 @@ chrome.runtime.onStartup.addListener(() => {
   debuggerHub.clearPersisted().catch(() => {});
   scanAndConnect().catch(() => {});
 });
-chrome.runtime.onInstalled.addListener(() => scanAndConnect().catch(() => {}));
+chrome.runtime.onInstalled.addListener((details) => {
+  (async () => {
+    await scanAndConnect();
+    if (details?.reason !== "install") return;
+    // A scan already in flight returns early, so read the token directly.
+    await loadConfig();
+    if (!config.token) await chrome.runtime.openOptionsPage();
+  })().catch(() => {});
+});
 scanAndConnect().catch(() => {});

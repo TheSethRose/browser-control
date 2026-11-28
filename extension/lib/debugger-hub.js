@@ -11,7 +11,7 @@ export const ATTACHED_STORAGE_KEY = "bc_attached_tabs";
 export const POST_ATTACH_SETUP_TIMEOUT_MS = 1_500;
 
 export function tabNotSharedMessage(tabId) {
-  return `REFUSED: tab ${tabId} isn't shared with Browser Control. Click the Browser Control icon on that tab, then Share this tab.`;
+  return `REFUSED: tab ${tabId} isn't shared with Browser Control. Click the Browser Control icon on that tab to share it.`;
 }
 
 const DIALOG_SAFE_METHODS = new Set([
