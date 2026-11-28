@@ -118,6 +118,15 @@ function openWs(url: string, origin: string = EXTENSION_ORIGIN): WebSocket {
   return ws;
 }
 
+/** The next message `match` accepts; the daemon's unasked pacing pushes and other frames are skipped. */
+async function waitFor(ws: WebSocket, match: (m: Record<string, unknown>) => boolean, timeoutMs = 3_000): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const m = await waitMessage(ws, Math.max(1, deadline - Date.now()));
+    if (match(m)) return m;
+  }
+}
+
 function waitMessage(ws: WebSocket, timeoutMs = 3_000): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("timed out waiting for ws message")), timeoutMs);
@@ -498,7 +507,7 @@ describe("extension relay backend", () => {
     expect(backend.isConnected()).toBe(true);
 
     // Ping/pong keepalive round-trip
-    const pongP = waitMessage(client.ws);
+    const pongP = waitFor(client.ws, (m) => m["type"] === "pong");
     client.ws.send(JSON.stringify({ type: "ping" }));
     expect(await pongP).toEqual({ type: "pong" });
   });
@@ -2566,8 +2575,13 @@ describe("pacing decisions over the relay", () => {
     expect(level()).toBe("natural");
 
     const { ws } = await connectMockExtension(port, token);
+    const pushed: Array<Record<string, unknown>> = [];
+    ws.addEventListener("message", (ev) => {
+      const m = JSON.parse(String(ev.data)) as Record<string, unknown>;
+      if (m["type"] === "pacing.summary" && m["id"] === undefined) pushed.push(m);
+    });
     const ask = async (msg: Record<string, unknown>) => {
-      const reply = waitMessage(ws);
+      const reply = waitFor(ws, (m) => m["id"] === msg["id"]);
       ws.send(JSON.stringify({ type: "pacing", ...msg }));
       return reply;
     };
@@ -2577,6 +2591,8 @@ describe("pacing decisions over the relay", () => {
 
     expect(await ask({ id: 3, action: "approveFast", host: "a.test" })).toMatchObject({ ok: true, summary: { requests: [], fast: ["a.test"] } });
     expect(level()).toBe("fast");
+    // Every change is also pushed unasked, so the toolbar dot follows without the popup open.
+    expect(pushed.at(-1)).toMatchObject({ ok: true, summary: { requests: [], fast: ["a.test"] } });
     expect(await ask({ id: 4, action: "clearWall", host: "b.test" })).toMatchObject({ ok: true, summary: { careful: [] } });
     expect(await ask({ id: 5, action: "setNatural", host: "a.test" })).toMatchObject({ ok: true, summary: { fast: [] } });
     expect(await ask({ id: 6, action: "turbo", host: "a.test" })).toMatchObject({ ok: false });

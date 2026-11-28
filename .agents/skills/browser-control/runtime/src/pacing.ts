@@ -167,6 +167,17 @@ export function loadPacing(file: string): PacingState {
   return state;
 }
 
+// The daemon runs this module twice: bundled into runtime/cli.js for commands, and from source for the
+// extension relay. A process-wide key gives both copies one listener set.
+const CHANGE_KEY = Symbol.for("browser-control.pacing-change");
+const changeListeners = ((globalThis as Record<symbol, unknown>)[CHANGE_KEY] ??= new Set()) as Set<(file: string) => void>;
+
+/** Runs `fn(file)` after every write in this process; returns the unsubscribe. */
+export function onPacingChange(fn: (file: string) => void): () => void {
+  changeListeners.add(fn);
+  return () => changeListeners.delete(fn);
+}
+
 /** Read fresh, apply `fn`, prune, and write atomically with private modes. Sync, so updates never interleave. */
 export function updatePacing(file: string, fn: (s: PacingState) => PacingState, now = Date.now()): PacingState {
   cache = undefined;
@@ -183,6 +194,11 @@ export function updatePacing(file: string, fn: (s: PacingState) => PacingState, 
   } catch {}
   renameSync(tmp, file);
   cache = { file, stamp: stampOf(file), state: next };
+  for (const fn of changeListeners) {
+    try {
+      fn(file);
+    } catch {}
+  }
   return next;
 }
 

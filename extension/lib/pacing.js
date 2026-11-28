@@ -58,7 +58,7 @@ export function isPopupSender(sender, popupUrl) {
  * One request/reply exchange per call over the relay: `send(obj)` puts a frame on the socket and returns
  * false when no daemon is connected. `handle(msg)` takes the daemon's `pacing.summary` replies.
  */
-export function createPacingClient({ send, timeoutMs = 2_000 }) {
+export function createPacingClient({ send, timeoutMs = 2_000, onSummary = () => {} }) {
   let nextId = 1;
   const pending = new Map();
   return {
@@ -82,11 +82,16 @@ export function createPacingClient({ send, timeoutMs = 2_000 }) {
         }
       });
     },
+    // Replies carry the request's id; the daemon also pushes a summary without one whenever pacing changes.
     handle(msg) {
-      if (msg?.type !== "pacing.summary" || !pending.has(msg.id)) return false;
+      if (msg?.type !== "pacing.summary") return false;
+      const summary = msg.ok === true ? normalizePacingSummary(msg.summary) : null;
+      if (summary) onSummary(summary);
       const done = pending.get(msg.id);
-      pending.delete(msg.id);
-      done(msg.ok === true ? normalizePacingSummary(msg.summary) : null);
+      if (done) {
+        pending.delete(msg.id);
+        done(summary);
+      }
       return true;
     },
   };

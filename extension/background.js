@@ -16,6 +16,7 @@ import {
   relayProofMessage,
   verifyHmacHex,
 } from "./lib/pairing.js";
+import { dottedIcon } from "./lib/icon-dot.js";
 import { createPacingClient, isPopupSender } from "./lib/pacing.js";
 import { createSessionTabs, validSessionKey } from "./lib/session-tabs.js";
 import { DEFAULT_SETTINGS, SETTINGS_KEYS, normalizeSettings } from "./lib/settings.js";
@@ -242,6 +243,12 @@ const ACTION_ICONS = {
   handoff: { 16: "icons/state-handoff-16.png", 32: "icons/state-handoff-32.png" },
 };
 let actionState = "";
+let approvalsPending = 0;
+const dottedIcons = new Map(); // state -> Promise<{size: ImageData}>
+
+function approvalDot() {
+  return approvalsPending > 0 && isAnyConnected();
+}
 
 function currentActionState() {
   if (handoffTabs.size > 0) return "handoff";
@@ -257,6 +264,7 @@ function currentNotice() {
 function actionTitle(state, notice) {
   if (state === "handoff") return "Browser Control: your turn";
   if (notice.kind === "fault") return `Browser Control: ${notice.text}`;
+  if (approvalDot()) return "Browser Control: approval needed";
   if (state === "attached") {
     const attached = debuggerHub.size();
     return `Browser Control: debugger on ${attached} tab${attached === 1 ? "" : "s"}`;
@@ -272,14 +280,28 @@ function updateBadge() {
   } catch {
     /* ignore */
   }
-  if (state === actionState) return;
-  actionState = state;
+  const dot = approvalDot();
+  const key = dot ? `${state}:dot` : state;
+  if (key === actionState) return;
+  actionState = key;
+  const reset = () => {
+    if (actionState === key) actionState = "";
+  };
   try {
-    chrome.action.setIcon?.({ path: ACTION_ICONS[state] })?.catch?.(() => {
-      actionState = "";
-    });
+    if (!dot) {
+      chrome.action.setIcon?.({ path: ACTION_ICONS[state] })?.catch?.(reset);
+      return;
+    }
+    if (!dottedIcons.has(state)) dottedIcons.set(state, dottedIcon(ACTION_ICONS[state]));
+    dottedIcons
+      .get(state)
+      .then((imageData) => (actionState === key ? chrome.action.setIcon({ imageData }) : undefined))
+      .catch(() => {
+        dottedIcons.delete(state);
+        reset();
+      });
   } catch {
-    /* ignore */
+    reset();
   }
 }
 
@@ -1577,6 +1599,11 @@ async function handleRequest(msg) {
 // Pacing goes to the first ready daemon; the user's decisions ride this paired, authenticated socket only.
 const pacingClient = createPacingClient({
   send: (obj) => sendJsonTo([...connections.values()].find((c) => c.state === "ready"), obj),
+  onSummary: (summary) => {
+    if (summary.requests.length === approvalsPending) return;
+    approvalsPending = summary.requests.length;
+    updateBadge();
+  },
 });
 
 function sendJsonTo(entry, obj) {
@@ -2062,6 +2089,8 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "bc-keepalive") {
     scanAndConnect().catch(() => {});
     tabCleanup.runIdleSweep().catch(() => {});
+    // Pushes keep the dot current; this catches requests that expired and daemons that never push.
+    if (isAnyConnected()) pacingClient.request("summary").catch(() => {});
   }
 });
 

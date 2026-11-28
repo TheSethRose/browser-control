@@ -14,7 +14,7 @@ import { dirname, join, resolve as resolvePath } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { EventBuffer, eventMatches, type CdpEvent, type EventMatcher } from "../events";
 import { normalizeSite } from "../notes";
-import { handleRelayPacing, pacingFilePath } from "../pacing";
+import { handleRelayPacing, onPacingChange, pacingFilePath } from "../pacing";
 import { PAGE_HELPERS_VERSION, type HelperStep, type NormalizedHelperCall } from "../page-helpers";
 import { isBlockedCdpMethod, isBrowserLevelMethod } from "../session";
 import { backendOrder, defaultTokenFilePath, readPrivateTokenSync } from "./router";
@@ -1101,6 +1101,15 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
 
   // BrowserLinks: profileId -> live authenticated BrowserLink
   const links = new Map<string, BrowserLink>();
+  const pacingFile = options.pacingFile ?? pacingFilePath();
+  // The toolbar dot: every paired link hears each pacing change (a new fast request, a decision) unasked.
+  const pushPacing = (link: BrowserLink): void => {
+    const reply = handleRelayPacing({ action: "summary" }, pacingFile, normalizeSite, now());
+    if (reply.ok) link.outbound.enqueue([JSON.stringify({ type: "pacing.summary", ...reply })]).catch(() => {});
+  };
+  const stopPacingPush = onPacingChange((file) => {
+    if (file === pacingFile) for (const link of links.values()) pushPacing(link);
+  });
   // All open pre-auth sockets (each carries its own sanitized handshake snapshot); recent rejections capped at MAX_TRACKED_HANDSHAKES.
   const preAuthSockets = new Set<ServerWebSocket<WsState>>();
   const recentRejections: TrackedRejection[] = [];
@@ -1399,6 +1408,7 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
         slug,
       }),
     );
+    pushPacing(link);
     notifyConnected();
   }
 
@@ -1435,7 +1445,7 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
     // The user's pacing clicks. Only a paired, authenticated link reaches this line, which is the one
     // way `fast` is set or a wall is cleared. An older extension never sends it; an older daemon ignores it.
     if (type === "pacing") {
-      const reply = handleRelayPacing(msg, options.pacingFile ?? pacingFilePath(), normalizeSite, now());
+      const reply = handleRelayPacing(msg, pacingFile, normalizeSite, now());
       const id = typeof msg["id"] === "number" ? msg["id"] : undefined;
       link.outbound.enqueue([JSON.stringify({ type: "pacing.summary", ...(id !== undefined ? { id } : {}), ...reply })]).catch(() => {});
     }
@@ -2409,6 +2419,7 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
     },
 
     async dispose() {
+      stopPacingPush();
       if (options.registerGlobal) {
         registerExtensionBcCall(undefined);
         registerExtensionRequest(undefined);

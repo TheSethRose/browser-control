@@ -68,9 +68,20 @@ describe("extension pacing client", () => {
     const client = createPacingClient({ send: (m: Record<string, unknown>) => (sent.push(m), true) });
     const pending = client.request("approveFast", "a.test");
     expect(sent).toEqual([{ type: "pacing", id: 1, action: "approveFast", host: "a.test" }]);
-    expect(client.handle({ type: "pacing.summary", id: 99, ok: true })).toBe(false);
+    expect(client.handle({ type: "pacing.summary", id: 99, ok: true })).toBe(true);
     expect(client.handle({ type: "pacing.summary", id: 1, ok: true, summary: { fast: ["a.test"] } })).toBe(true);
     expect(await pending).toEqual({ requests: [], fast: ["a.test"], careful: [] });
+  });
+
+  test("pushed summaries and replies both reach onSummary; a failed reply does not", async () => {
+    const seen: Array<{ requests: unknown[] }> = [];
+    const client = createPacingClient({ send: () => true, onSummary: (x: { requests: unknown[] }) => seen.push(x) });
+    expect(client.handle({ type: "pacing.summary", ok: true, summary: { requests: [{ host: "a.test", at: iso(NOW) }] } })).toBe(true);
+    const pending = client.request("denyFast", "a.test");
+    expect(client.handle({ type: "pacing.summary", id: 1, ok: true, summary: { requests: [] } })).toBe(true);
+    expect(await pending).toEqual({ requests: [], fast: [], careful: [] });
+    expect(client.handle({ type: "pacing.summary", ok: false, error: "x" })).toBe(true);
+    expect(seen.map((x) => x.requests.length)).toEqual([1, 0]);
   });
 
   test("unknown actions, bad hosts, no daemon, and a silent daemon all resolve to null", async () => {

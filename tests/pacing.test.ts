@@ -9,6 +9,7 @@ import {
   effectiveLevel,
   emptyPacing,
   loadPacing,
+  onPacingChange,
   parsePacing,
   prunePacing,
   recordWall,
@@ -16,6 +17,7 @@ import {
   runPaceCommand,
   setCareful,
   type PacingState,
+  updatePacing,
 } from "../src/pacing";
 import { createPageHelperHandler } from "../src/page-runner";
 import { shouldPaste } from "../src/typing";
@@ -149,5 +151,23 @@ describe("pace command", () => {
     expect(loadPacing(file)).toEqual(emptyPacing());
     expect(pace({ sub: "careful", site: "a.test", hours: "-1" }).ok).toBe(false);
     expect(pace({ sub: "careful" }).ok).toBe(false);
+  });
+});
+
+describe("change hook", () => {
+  test("every write tells the listeners which file changed, until they unsubscribe", () => {
+    const dir = mkdtempSync(join(tmpdir(), "bc-pacing-hook-"));
+    const file = join(dir, "pacing.json");
+    const seen: string[] = [];
+    const stop = onPacingChange((f) => seen.push(f));
+    try {
+      updatePacing(file, (s) => requestFast(s, "a.test", undefined, NOW), NOW);
+      stop();
+      updatePacing(file, (s) => s, NOW);
+      expect(seen).toEqual([file]);
+    } finally {
+      stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

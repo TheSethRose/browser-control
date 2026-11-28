@@ -666,6 +666,21 @@ async function main(): Promise<number> {
         const extOrigin = /^chrome-extension:\/\/[a-p]{32}/.exec(targets.find((x) => x.type === "service_worker" && x.url.startsWith("chrome-extension://"))?.url ?? "")?.[0];
         let card = "no extension service worker";
         let allowed = "";
+        const swTarget = targets.find((x) => x.type === "service_worker" && x.url.startsWith("chrome-extension://")) as { targetId?: string } | undefined;
+        const swSession = swTarget?.targetId ? (await devtools.send("Target.attachToTarget", { targetId: swTarget.targetId, flatten: true })).sessionId : "";
+        const swEval = async (expression: string): Promise<string> =>
+          swSession ? String((await devtools.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }, swSession))?.result?.value ?? "") : "no service worker";
+        // The daemon pushes the new request, so the toolbar flags it without the popup open.
+        const titleWait = (want: boolean) =>
+          swEval(
+            `(async()=>{for(let i=0;i<20;i++){const t=await chrome.action.getTitle({});if(t.includes("approval needed")===${want})return t;await new Promise(r=>setTimeout(r,150));}return "stuck: "+(await chrome.action.getTitle({}));})()`,
+          );
+        const dotTitle = await titleWait(true);
+        record("site-pacing-toolbar-dot", dotTitle === "Browser Control: approval needed", dotTitle);
+        const pixel = await swEval(
+          "(async()=>{const b=await createImageBitmap(await (await fetch(chrome.runtime.getURL('icons/icon-16.png'))).blob());const c=new OffscreenCanvas(16,16).getContext('2d');c.drawImage(b,0,0);c.fillStyle='#f97316';c.beginPath();c.arc(12,4,3,0,7);c.fill();return [...c.getImageData(12,4,1,1).data].join(',');})()",
+        );
+        record("site-pacing-dot-draws", pixel === "249,115,22,255", pixel);
         if (extOrigin) {
           const { targetId } = await devtools.send("Target.createTarget", { url: `${extOrigin}/popup.html` });
           const { sessionId } = await devtools.send("Target.attachToTarget", { targetId, flatten: true });
@@ -693,6 +708,9 @@ async function main(): Promise<number> {
           );
           await devtools.send("Target.closeTarget", { targetId }).catch(() => {});
         }
+        const clearTitle = await titleWait(false);
+        record("site-pacing-toolbar-dot-clear", !clearTitle.includes("approval needed") && !clearTitle.startsWith("stuck"), clearTitle);
+        if (swSession) await devtools.send("Target.detachFromTarget", { sessionId: swSession }).catch(() => {});
         record("site-pacing-popup-card", /Agent asks: fast mode on approve\.test/.test(card), card);
         record("site-pacing-popup-allow", allowed === "clicked", allowed);
         await check("site-pacing-approved", ["pace", "status"], /^approve\.test {2}fast$/m);
