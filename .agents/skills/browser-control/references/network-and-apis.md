@@ -4,7 +4,7 @@ Observe or mock traffic, query a site's own JSON API, manage downloads, and insp
 
 ## 1. Network observation and mocking
 
-Action receipts (`click`, `type`, `select`, `do`) automatically append passive same-origin 4xx/5xx HTTP errors and uncaught JS exceptions (status and path only — no headers, bodies, or cookies). Enable CDP `Network` or `Fetch` only when you need full bodies, headers, timing, or mocking.
+Action receipts (`click`, `type`, `select`, `do`) automatically append passive same-origin 4xx/5xx HTTP errors and uncaught JS exceptions (status and path only — no headers, bodies, or cookies). Enable CDP `Network` or `Fetch` only when you need full bodies, headers, timing, or mocking, on a site the user owns or asked you to debug. It is not a way to find endpoints to call on other sites.
 
 1. **Arm before the action:** `call execute_cdp '{"method":"Network.enable"}'`. Drain stale events first: `call read_events '{"method":"Network.responseReceived"}' >/dev/null`.
 2. **Wait for a response:**
@@ -25,7 +25,9 @@ Action receipts (`click`, `type`, `select`, `do`) automatically append passive s
 
 ## 2. Use the site's own JSON API (bulk reads)
 
-When extracting structured data from a signed-in tab, one `fetch` in `eval` beats paginating the UI:
+Use this only when the user asked for an API call, a `flow` they saved covers it, or the site has a section below. Otherwise read the pages (`text`, `query`, `text --scroll`), even when that is slower. A request the page would not have made can pop a browser sign-in box, trip a rate limit, flag the account, or knock a small device such as a router offline. Never guess or probe for endpoints, and never switch to an API because it would be faster.
+
+When one of those holds, one `fetch` in `eval` replaces paginating the UI:
 
 ```bash
 $BCD eval - <<'JS'

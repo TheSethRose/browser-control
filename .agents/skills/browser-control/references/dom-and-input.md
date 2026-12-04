@@ -2,6 +2,8 @@
 
 Interact with controls, forms, iframes, shadow DOM, native dialogs, and scroll containers.
 
+Contents: 1. Ref and label input · 2. Fill and submit a form · 3. Advanced input (drag, date pickers) · 4. Iframes and shadow DOM · 5. Native JavaScript dialogs · 6. Scrolling and viewport emulation · 7. Recipes
+
 ## 1. Ref and label input (preferred)
 
 ```bash
