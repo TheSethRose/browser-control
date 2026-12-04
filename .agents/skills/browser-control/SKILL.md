@@ -30,7 +30,8 @@ $BCD click "Next"                          # ref or exact label; prints diff + H
 - **Take the user where they will act:** when they ask to be taken to a page to do a step themselves, open it and run `handoff '<what they do there>'`, which brings the tab forward with that message and waits for Continue (on `cdp`, `Target.activateTarget` and say the step in chat).
 - **Trust action receipts:** `click`, `type`, `select`, `upload`, `key`, `fill`, `do` print DOM diffs (`+`, `-`, `~`, `# url:`) plus passive 4xx/5xx HTTP and uncaught JS errors. Refs on `+` lines work immediately.
 - **Batch safely:** prefer one `fill`/`do` over many single calls. Use `fill` or `do` (`click`, `type`, `select`, `upload`, `wait`, `key`); keep committing clicks (Submit, Send, Publish) as separate approved calls.
-- **Labels are exact:** `AMBIGUOUS` lists candidate refs — pick the ref instead of rewording. For bulk reads, call the site's JSON API from `eval` (`references/network-and-apis.md`).
+- **Labels are exact:** `AMBIGUOUS` lists candidate refs — pick the ref instead of rewording.
+- **Read pages, don't call the site's API:** get data with `snap`, `text`, `query` and `form` on pages you open, as a person would. Don't send requests of your own to a site's API or internal endpoints (`fetch` in `eval` or `script`, `read-urls` or `flow record` on API URLs, replayed or hand-built requests through `call`), and don't capture traffic or probe to find endpoints. Allowed only when the user asked for it, a `flow` they saved covers it, or `references/network-and-apis.md` names that site's API. "Faster" is never a reason: if reading pages is too slow, say so and ask. This covers devices on the user's network too (a router, NAS or printer admin page), which a burst of requests can knock offline.
 
 ### First run: set up the extension
 
