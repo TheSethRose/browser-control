@@ -201,7 +201,23 @@
           "url": { "type": "string" },
           "targetId": { "type": "string" },
           "timeoutMs": { "type": "number" },
-          "until": { "type": "string", "enum": ["load", "domcontentloaded"] }
+          "until": { "type": "string", "enum": ["load", "domcontentloaded"] },
+          "browser": {
+            "type": "string",
+            "description": "Slug of a browser connected through the extension. Without targetId, opens a new tab there. Fails if that browser is not connected."
+          },
+          "newWindow": {
+            "type": "boolean",
+            "description": "Open the URL in a new window. Extension only; ignored over remote debugging."
+          },
+          "newTab": {
+            "type": "boolean",
+            "description": "Open the URL in a new tab; ignored when targetId is set. Extension only; ignored over remote debugging."
+          },
+          "keepOpen": {
+            "type": "boolean",
+            "description": "Keep an agent tab open past idle cleanup. Extension only; ignored over remote debugging."
+          }
         }
       },
       "outputs": {
