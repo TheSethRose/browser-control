@@ -52,6 +52,22 @@ describe("browser-control manifest", () => {
     expect(validateInput(schema, {})).not.toBeNull();
   });
 
+  test("navigate declares the extension tab options", async () => {
+    const manifest = await loadManifest();
+    const schema = manifest.operations.find((o) => o.name === "navigate")?.inputs;
+    expect(schema).toMatchObject({
+      properties: {
+        browser: { type: "string" },
+        newWindow: { type: "boolean" },
+        newTab: { type: "boolean" },
+        keepOpen: { type: "boolean" },
+      },
+    });
+    const url = "https://example.com/";
+    expect(validateInput(schema, { url, browser: "chrome-a1b2c3", newWindow: true, newTab: true, keepOpen: true })).toBeNull();
+    expect(validateInput(schema, { url, keepOpen: "yes" })).not.toBeNull();
+  });
+
   test("select_target and wait_for_event require their key inputs", async () => {
     const manifest = await loadManifest();
     const select = manifest.operations.find((o) => o.name === "select_target")?.inputs;
