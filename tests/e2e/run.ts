@@ -271,10 +271,12 @@ async function main(): Promise<number> {
 
   const bc = async (args: string[], timeoutMs = 45_000, extraEnv: Record<string, string> = {}): Promise<string> => {
     const proc = spawn([WRAPPER, ...args], { env: { ...env, ...extraEnv }, stdout: "pipe", stderr: "pipe", cwd: tmp });
-    const timer = setTimeout(() => killCall(proc.pid), timeoutMs);
+    let stopKilling: (() => void) | undefined;
+    const timer = setTimeout(() => (stopKilling = killCall(proc.pid)), timeoutMs);
     const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
     await proc.exited;
     clearTimeout(timer);
+    stopKilling?.();
     return (out + err).trim();
   };
   const check = async (name: string, args: string[], expect: RegExp, timeoutMs?: number) => {
