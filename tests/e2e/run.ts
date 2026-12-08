@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Glob } from "bun";
 import { E2E_PORT_END, E2E_PORT_START, patchExtensionPorts, pickRelayPort, RELAY_PORTS_ENV } from "./relay-port";
-import { killTree } from "./kill-tree";
+import { killCall } from "./kill-call";
 import { runPacingCheck, type NavEntry } from "./pacing";
 import { runStaleExtensionCheck } from "./stale-extension";
 import { type Section, SHARD_ENV, selectSections } from "./shards";
@@ -271,7 +271,7 @@ async function main(): Promise<number> {
 
   const bc = async (args: string[], timeoutMs = 45_000, extraEnv: Record<string, string> = {}): Promise<string> => {
     const proc = spawn([WRAPPER, ...args], { env: { ...env, ...extraEnv }, stdout: "pipe", stderr: "pipe", cwd: tmp });
-    const timer = setTimeout(() => killTree(proc.pid), timeoutMs);
+    const timer = setTimeout(() => killCall(proc.pid), timeoutMs);
     const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
     await proc.exited;
     clearTimeout(timer);

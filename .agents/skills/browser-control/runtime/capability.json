@@ -204,7 +204,7 @@
           "until": { "type": "string", "enum": ["load", "domcontentloaded"] },
           "browser": {
             "type": "string",
-            "description": "Slug of a browser connected through the extension. Without targetId, opens a new tab there. Fails if that browser is not connected."
+            "description": "Slug of a browser connected through the extension. Without targetId, opens the URL there instead of in the active tab. Fails if that browser is not connected."
           },
           "newWindow": {
             "type": "boolean",
