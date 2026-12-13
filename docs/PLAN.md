@@ -418,8 +418,9 @@ Done when: `bun run build:skill`, `typecheck`, `bun test`, `tests/e2e/`, and all
 | Scroll into view | Already in view: nothing. Otherwise 1–4 eased wheel flicks over the target's scroller toward 32–54% of the viewport height; stops when the page stops moving, then falls back to an instant `scrollIntoView` | flicks 280–680 px (scrolls shorter than 280 px use one flick of exactly that length; lengths are whole pixels), 4–12 events at 15–19 ms (fewer when the flick is too short to split), 75–175 ms apart; total ≤ 650 ms |
 | `do`/`fill` pacing | Think pause between steps, minus time already spent settling; none after `wait` or the last step | 160–420 ms |
 | Post-`nav` dwell | Applied lazily before the next input, not inside `nav`, so reads and slow agent turns add nothing | `clamp(220 + 0.08·chars·(0.8–1.25), 220, 850)` ms |
+| Navigation starts | Space natural starts across tabs and hosts in the daemon, crediting elapsed time | 2.0–2.6 s, or 4–7 s on careful sites |
 | Pagination | A same-host navigation within 4 s of the last one waits out a jittered minimum gap | 1.6–2.8 s |
-| `text --scroll` | Jittered step size and pauses, still attach-free | 0.72–0.92 × height; 140–290 ms; 10% chance of 320–600 ms |
+| `text --scroll` | Eased moves with reading pauses. Natural reads stay where they finish. | 0.35–0.60 × height over 260–480 ms, then 450–900 ms or occasionally 1.1–1.9 s |
 
 **Switches.** Natural browsing is on by default, and one switch also covers typing. In order: `--fast` on the command (or `"fast": true` on a `do`/`script` step); `BROWSER_CONTROL_NATURAL=on|off`; the one-line file `~/.config/browser-control/natural` (`on`/`off`, read on each call); default on.
 

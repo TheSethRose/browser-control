@@ -659,24 +659,41 @@ export function planPaginationGap(rng: () => number = Math.random, careful = fal
   return clamp(Math.round(triangular(rng, lo, hi)), lo, hi);
 }
 
+/** Minimum spacing between natural `nav` starts in one daemon, whatever the tab or host: 2.0–2.6 s. */
+export const NAV_START_GAP_MS: readonly [number, number] = [2000, 2600];
+/** The same spacing on a careful site: 4–7 s. */
+export const CAREFUL_NAV_START_GAP_MS: readonly [number, number] = [4000, 7000];
+
+/**
+ * Jittered minimum gap between two `nav` starts anywhere in the daemon, measured from the previous
+ * start, so a burst of navs across tabs or hosts spreads out. Never below 2 s (4 s on a careful site).
+ */
+export function planNavStartGap(rng: () => number = Math.random, careful = false): number {
+  const [lo, hi] = careful ? CAREFUL_NAV_START_GAP_MS : NAV_START_GAP_MS;
+  return clamp(Math.round(triangular(rng, lo, hi)), lo, hi);
+}
+
 export interface TextScrollStepPlan {
-  /** Fraction of the scroller's height to advance (0.72–0.92). */
+  /** Fraction of the scroller's height to advance (0.35–0.6): a short move, well under one screen. */
   heightFactor: number;
-  /** Pause after this step: 140–290 ms, or 320–600 ms on roughly 10% of steps. */
+  /** How long the eased move takes: 260–480 ms. */
+  glideMs: number;
+  /** Reading pause after this step: 450–900 ms, or 1100–1900 ms on roughly 12% of steps. */
   pauseMs: number;
 }
 
 /**
- * One `text --scroll` reading step: a jittered slice of the viewport height and a reading pause.
+ * One natural `text --scroll` reading step: a short eased move and a reading pause.
  *
- * Steps stay in-page (`scrollTop` assignment plus `setTimeout`), so the read never attaches the
+ * Steps stay in-page (small `scrollTop` increments on timers), so the read never attaches the
  * debugger. Plan a batch of steps up front with the injected `rng` for determinism.
  */
 export function planTextScrollStep(rng: () => number = Math.random): TextScrollStepPlan {
-  const heightFactor = randBetween(rng, 0.72, 0.92);
-  const slow = rng() < 0.1;
+  const heightFactor = randBetween(rng, 0.35, 0.6);
+  const slow = rng() < 0.12;
   const pauseMs = slow
-    ? clamp(Math.round(randBetween(rng, 320, 600)), 320, 600)
-    : clamp(Math.round(randBetween(rng, 140, 290)), 140, 290);
-  return { heightFactor: Math.round(heightFactor * 100) / 100, pauseMs };
+    ? clamp(Math.round(randBetween(rng, 1100, 1900)), 1100, 1900)
+    : clamp(Math.round(randBetween(rng, 450, 900)), 450, 900);
+  const glideMs = clamp(Math.round(randBetween(rng, 260, 480)), 260, 480);
+  return { heightFactor: Math.round(heightFactor * 100) / 100, glideMs, pauseMs };
 }
