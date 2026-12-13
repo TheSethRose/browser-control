@@ -48,7 +48,9 @@ import {
 } from "./flows";
 import { drawMarksOnImage, type MarkBox } from "./marks";
 import {
+  CAREFUL_NAV_START_GAP_MS,
   CAREFUL_PAGINATION_WINDOW_MS,
+  NAV_START_GAP_MS,
   DEFAULT_VIEWPORT,
   PAGINATION_WINDOW_MS,
   isNaturalEnabled,
@@ -56,6 +58,7 @@ import {
   planClickTiming,
   planKeyHold,
   planNavDwell,
+  planNavStartGap,
   planPaginationGap,
   planPointerPath,
   planTextScrollStep,
@@ -300,6 +303,8 @@ const PACE_INPUT_ACTIONS = new Set(["click", "hover", "type", "select", "upload"
 
 /** Reading steps planned up front for `text --scroll` (bounds a 60 s scroll at ~1 s per step). */
 const TEXT_SCROLL_PLAN_STEPS = 64;
+/** Default `text --scroll` budget at natural pace; the bulk reader keeps its 25 s default. */
+const TEXT_SCROLL_NATURAL_TIMEOUT_MS = 55_000;
 
 type Point = { x: number; y: number; hidden: boolean; before?: string; box?: Box2D; viewport?: Viewport };
 type ScrollerDetail = {
@@ -465,6 +470,28 @@ export function createPageHelperHandler(
   const lastNavByTab = new Map<string, { at: number; host: string }>();
   /** Dwell still owed after a nav, paid lazily before the next input on that tab. */
   const pendingNavPaceByTab = new Map<string, { navAt: number; chars: number }>();
+
+  /** When the latest `nav` started (or is booked to start), across every tab and host in this daemon. */
+  let lastNavStartAt: number | undefined;
+  let lastNavDispatchAt: number | undefined;
+
+  /**
+   * Space `nav` starts across the whole daemon: a natural nav starts no sooner than 2.0–2.6 s (4–7 s on a
+   * careful site) after the previous nav start on any tab or host. Time already spent counts, so a slow
+   * agent turn adds nothing. The slot is booked before the wait, so concurrent navs queue up one gap apart
+   * instead of all waking together. A fast nav never waits, but still starts the clock for the next one.
+   */
+  async function paceNavStart(paced: boolean): Promise<void> {
+    const t = now();
+    let startAt = t;
+    if (paced && lastNavStartAt !== undefined) {
+      const isCareful = careful();
+      const [, hi] = isCareful ? CAREFUL_NAV_START_GAP_MS : NAV_START_GAP_MS;
+      if (t - lastNavStartAt < hi) startAt = Math.max(t, lastNavStartAt + planNavStartGap(rng, isCareful));
+    }
+    lastNavStartAt = Math.max(lastNavStartAt ?? startAt, startAt);
+    if (startAt > t) await pause(startAt - t);
+  }
 
   /**
    * Wait out the pagination gap before navigating: a same-host nav within 4 s of the previous one on
@@ -3523,12 +3550,15 @@ export function createPageHelperHandler(
             ...(Number(input["limit"]) > 0 ? { limit: Number(input["limit"]) } : {}),
             ...(Number(input["timeoutMs"]) > 0 ? { timeoutMs: Number(input["timeoutMs"]) } : {}),
           };
-          // Natural reading pace stays in-page (no debugger attach): plan step slices and pauses up front.
+          // Natural reading pace stays in-page (no debugger attach): plan short eased moves and reading pauses up front.
           if (isNatural(input)) {
+            // Reading at this pace covers about one screen every 2.4 s, so the default budget is longer.
+            if (opts["timeoutMs"] === undefined) opts["timeoutMs"] = TEXT_SCROLL_NATURAL_TIMEOUT_MS;
             const steps = Array.from({ length: TEXT_SCROLL_PLAN_STEPS }, () => planTextScrollStep(rng));
             opts["scrollPace"] = {
               factors: steps.map((s) => s.heightFactor),
               pauses: steps.map((s) => s.pauseMs),
+              glides: steps.map((s) => s.glideMs),
             };
           }
           return maybeSaveOut(await evalHelper({ kind: "bc", method: "scrollRead", args: [opts] }, targetId, 65_000), input);
@@ -3677,10 +3707,21 @@ export function createPageHelperHandler(
         // A session nav picks its tab inside the backend, so the session keys its own pagination clock;
         // a forced new tab has no previous page to paginate from.
         const paceKey = navTarget === undefined && sessionKey ? `session:${sessionKey}` : navTarget;
+        // Every nav start is spaced daemon-wide first, a forced new tab included.
+        await paceNavStart(paced);
         // Pagination belongs to nav, so the minimum gap lands between the two navigations.
         if (paced && !forceNewTab) await pacePagination(paceKey, url);
+        // A late timer or a longer pagination wait can collapse booked slots. Recheck at dispatch
+        // after every wake, since another caller may have dispatched while this one slept.
+        const floor = (careful() ? CAREFUL_NAV_START_GAP_MS : NAV_START_GAP_MS)[0];
+        while (paced && lastNavDispatchAt !== undefined) {
+          const remaining = lastNavDispatchAt + floor - now();
+          if (remaining <= 0) break;
+          await pause(remaining);
+        }
         // Stamp the clock at dispatch, so a slow load never eats into the pagination gap.
         const navAt = now();
+        lastNavDispatchAt = navAt;
         const nav = await timed("wait", () => invoke("navigate", {
           url,
           until,

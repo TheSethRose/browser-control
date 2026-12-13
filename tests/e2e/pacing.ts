@@ -452,13 +452,13 @@ export async function runPacingCheck(
       `requests ${showReqs(reqsSince(from))} dispatch gap=${fmt(gap)}ms call=${fmt(second.ms)}ms`);
   }
   {
-    // A nav onto another host is not pagination, and neither is the nav back off it: the host changes on
-    // both sides of the pair, so nothing waits.
+    // A nav onto another host is not pagination, and neither is the nav back off it, but every nav start
+    // is still spaced 2.0-2.6 s from the one before it, whatever the host.
     const from = opts.navLog.length;
     await bc(["nav", opts.frameUrl]);
     const back = await timed(["nav", `${base}/paging-c`]);
     const gap = gapBetween("/frame", "/paging-c");
-    judged("pacing-pagination-cross-host", gap < 1600 - TOL && back.ms < 1600 - TOL,
+    judged("pacing-pagination-cross-host", between(gap, 2000, 2600),
       `requests ${showReqs(reqsSince(from))} cross-host gap=${fmt(gap)}ms call=${fmt(back.ms)}ms`);
   }
   {

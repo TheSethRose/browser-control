@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = 14;
+  const VERSION = 15;
   if (globalThis.__bc && globalThis.__bc.v === VERSION) return;
 
   const INTERACTIVE = [
@@ -1762,48 +1762,98 @@
     const deadline = performance.now() + timeoutMs;
     let stagnant = 0;
     let reason = 'scrolled to the end of the list';
-    // Provided by the daemon when natural browsing is on: per-step height factor and pause.
+    // Provided by the daemon when natural browsing is on: per-step height factor, move time and reading pause.
     const scrollPace = opts.scrollPace && typeof opts.scrollPace === 'object' ? opts.scrollPace : null;
+    const planOf = (key) => (scrollPace && Array.isArray(scrollPace[key]) ? scrollPace[key] : []);
+    const factors = planOf('factors');
+    const pauses = planOf('pauses');
+    const glides = planOf('glides');
+    // Natural reading moves in small eased increments from where the page is and stays where it ends.
+    const natural = glides.length > 0 && factors.length > 0 && pauses.length > 0;
     let scrollIdx = 0;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const viewHeight = () => (scroller === document.scrollingElement ? innerHeight : scroller.clientHeight);
+    const collect = () => {
+      for (const r of rowNodes()) {
+        const text = maskCard(clean((r.innerText || r.textContent || '').replace(/\n+/g, ' · '), 400));
+        if (!text) continue;
+        const key = r.getAttribute?.('aria-posinset') || r.getAttribute?.('aria-rowindex')
+          || r.getAttribute?.('data-index') || r.getAttribute?.('data-id') || r.getAttribute?.('data-key')
+          || r.id || `${Math.round(r.offsetTop / 8)}:${text.slice(0, 80)}`;
+        if (!seen.has(key)) seen.set(key, text);
+      }
+    };
+    // Ease `dist` px over `ms`: one small increment per frame, sized by the time that really passed,
+    // so a throttled tab still arrives on time. No single increment exceeds a third of the view.
+    const glideBy = async (dist, ms) => {
+      const from = scroller.scrollTop;
+      const cap = Math.max(40, viewHeight() / 3);
+      const started = performance.now();
+      let done = 0;
+      for (;;) {
+        await sleep(16);
+        const p = Math.min(1, (performance.now() - started) / Math.max(16, ms));
+        const eased = p < 0.5 ? 2 * p * p : 1 - 2 * (1 - p) * (1 - p);
+        const want = dist * eased - done;
+        if (Math.abs(want) < 1) {
+          if (p >= 1) break;
+          continue;
+        }
+        const move = Math.sign(want) * Math.min(Math.abs(want), cap);
+        const before = scroller.scrollTop;
+        scroller.scrollTop = from + done + move;
+        done += move;
+        // Stop when the scroller is at an end, or when the whole distance is covered.
+        if (scroller.scrollTop === before) break;
+        if (p >= 1 && Math.abs(dist - done) < 1) break;
+      }
+    };
 
     try {
-      scroller.scrollTop = 0;
-      await new Promise((r) => setTimeout(r, 80));
-      for (;;) {
-        const rows = rowNodes();
-        const beforeCount = seen.size;
-        for (const r of rows) {
-          const text = maskCard(clean((r.innerText || r.textContent || '').replace(/\n+/g, ' · '), 400));
-          if (!text) continue;
-          const key = r.getAttribute?.('aria-posinset') || r.getAttribute?.('aria-rowindex')
-            || r.getAttribute?.('data-index') || r.getAttribute?.('data-id') || r.getAttribute?.('data-key')
-            || r.id || `${Math.round(r.offsetTop / 8)}:${text.slice(0, 80)}`;
-          if (!seen.has(key)) seen.set(key, text);
+      if (natural) {
+        // Walk back up to the start in the same short moves, never a jump to the top. Rows are read on the
+        // way down only, so they come out in page order.
+        while (scroller.scrollTop > 0 && performance.now() < deadline) {
+          const i = scrollIdx++;
+          const prevTop = scroller.scrollTop;
+          await glideBy(-Math.min(prevTop, Math.round(viewHeight() * factors[i % factors.length])), glides[i % glides.length]);
+          if (scroller.scrollTop === prevTop) break;
+          await sleep(Math.min(160, pauses[i % pauses.length]));
         }
+      } else {
+        scroller.scrollTop = 0;
+        await sleep(80);
+      }
+      for (;;) {
+        const beforeCount = seen.size;
+        collect();
         if (seen.size >= limit) { reason = `reached limit of ${limit} rows`; break; }
         if (performance.now() >= deadline) { reason = `timed out after ${timeoutMs}ms`; break; }
         const prevTop = scroller.scrollTop;
-        const height = scroller === document.scrollingElement ? innerHeight : scroller.clientHeight;
+        const height = viewHeight();
         // Plans are short; cycle them so a long read keeps its paced step and pause past the last entry.
-        const fLen = scrollPace && Array.isArray(scrollPace.factors) ? scrollPace.factors.length : 0;
-        const pLen = scrollPace && Array.isArray(scrollPace.pauses) ? scrollPace.pauses.length : 0;
-        const factor = fLen ? scrollPace.factors[scrollIdx % fLen] : null;
-        const pauseMs = pLen ? scrollPace.pauses[scrollIdx % pLen] : null;
+        const fLen = factors.length;
+        const pLen = pauses.length;
+        const factor = fLen ? factors[scrollIdx % fLen] : null;
+        const pauseMs = pLen ? pauses[scrollIdx % pLen] : null;
+        const glideMs = natural ? glides[scrollIdx % glides.length] : null;
         scrollIdx++;
         // Paced steps keep their jittered size in any scroller; the 200 px floor is for the fast path only.
         const step = Number.isFinite(factor) ? Math.round(height * factor) : Math.max(200, Math.round(height * 0.9));
-        scroller.scrollTop = prevTop + step;
-        await new Promise((r) => setTimeout(r, Number.isFinite(pauseMs) ? pauseMs : 120));
+        if (natural) await glideBy(step, glideMs);
+        else scroller.scrollTop = prevTop + step;
+        await sleep(Number.isFinite(pauseMs) ? pauseMs : 120);
         if (scroller.scrollTop === prevTop && seen.size === beforeCount) {
           stagnant++;
           if (stagnant >= 2) break;
-          await new Promise((r) => setTimeout(r, 250));
+          await sleep(250);
         } else {
           stagnant = 0;
         }
       }
     } finally {
-      scroller.scrollTop = origTop;
+      // The bulk reader puts the page back; a natural read stays where the reading ended.
+      if (!natural) scroller.scrollTop = origTop;
     }
 
     const allRows = [...seen.values()];
