@@ -53,14 +53,17 @@
   }).observe(document, { childList: true, subtree: true });
 
   for (const field of fields()) {
-    field.addEventListener("focus", () => {
+    const open = () => {
       if (disabled) return;
       const r = field.getBoundingClientRect();
       menu.style.cssText = `all: initial; position: fixed; display: block; z-index: 2147483647; left: ${r.left}px; top: ${r.bottom}px; width: ${r.width}px; height: 170px`;
       if (menu.isConnected) return;
       (field.closest("dialog:modal") ?? document.body).append(menu);
       menu.showPopover();
-    });
+    };
+    field.addEventListener("focus", open);
+    // A dialog can focus the field before this script runs, so a click then fires no focus event.
+    field.addEventListener("click", open);
     field.addEventListener("blur", () =>
       setTimeout(() => {
         if (![...fields(), menu].includes(document.activeElement)) menu.remove();
