@@ -98,6 +98,7 @@ function renderMain(s) {
 }
 
 function renderSettings(cfg = {}) {
+  setValue($("profileName"), cfg.profileName || "");
   const grouped = cfg.tabGroupMode !== "none";
   $("groupTabs").checked = grouped;
   setValue($("groupName"), cfg.groupName || "Agents");
@@ -212,6 +213,7 @@ $("viewTabsBtn").addEventListener("click", async () => {
 });
 $("closeTabsBtn").addEventListener("click", () => send({ type: "closeAgentTabs" }));
 
+$("profileName").addEventListener("change", (ev) => saveSettings({ profileName: ev.target.value }));
 $("groupTabs").addEventListener("change", (ev) => saveSettings({ tabGroupMode: ev.target.checked ? "shared" : "none" }));
 $("groupName").addEventListener("change", (ev) => saveSettings({ groupName: ev.target.value }));
 $("autoCollapse").addEventListener("change", (ev) => saveSettings({ autoCollapse: ev.target.checked }));

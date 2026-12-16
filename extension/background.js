@@ -1644,6 +1644,12 @@ function sendJsonTo(entry, obj) {
   return true;
 }
 
+/** Tell a ready daemon about a rename. An older daemon ignores the message. */
+function syncProfileName(entry) {
+  if (entry.state !== "ready" || entry.sentProfileName === settings.profileName) return;
+  if (sendJsonTo(entry, { type: "profile", name: settings.profileName })) entry.sentProfileName = settings.profileName;
+}
+
 function closeConnection(port) {
   const entry = connections.get(port);
   if (!entry) return;
@@ -1760,7 +1766,9 @@ async function openRelaySocket(port, versionInfo) {
         extProofMessage(port, relayNonce.toLowerCase(), extNonce),
       );
       entry.state = "auth_sent";
-      sendJsonTo(entry, { type: "auth.response", proof: extProof });
+      // The relay has proved the token by now. The name is not part of the proof; an older daemon ignores it.
+      entry.sentProfileName = settings.profileName;
+      sendJsonTo(entry, { type: "auth.response", proof: extProof, profileName: entry.sentProfileName });
       return;
     }
 
@@ -1776,6 +1784,7 @@ async function openRelaySocket(port, versionInfo) {
       fault = "";
       backoffMs = BACKOFF_MIN_MS;
       updateBadge();
+      syncProfileName(entry);
       if (entry.keepaliveTimer) clearInterval(entry.keepaliveTimer);
       entry.keepaliveTimer = setInterval(async () => {
         // Calling chrome.runtime.getPlatformInfo() resets Chromium's 30 s MV3 worker idle timer.
@@ -1978,6 +1987,7 @@ if (chrome.storage?.onChanged) {
     if (touched) {
       settings = normalizeSettings(merged);
       scheduleIdleSweepTimer();
+      for (const entry of connections.values()) syncProfileName(entry);
       if ("groupName" in changes || "groupColor" in changes) windowGroups.refreshAllAgentGroups().catch(() => {});
     }
   });
@@ -2067,6 +2077,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       updateBadge();
       sendResponse({ ok: true, mode: config.mode });
     } else if (msg.type === "setSettings") {
+      // A just-started worker still holds defaults; saving over them would wipe the stored settings.
+      if (!configLoaded) await loadConfig();
       settings = normalizeSettings({ ...settings, ...(msg.settings || {}) });
       await chrome.storage.local.set({ ...settings });
       scheduleIdleSweepTimer();

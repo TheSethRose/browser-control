@@ -35,7 +35,7 @@ Other `extension` subcommands:
 | Command | What it does |
 | --- | --- |
 | `extension status` | Relay port, connected browsers, protocol and helper versions, pairing state, and any pending/rejected handshakes with a fix line. |
-| `extension browsers` | Connected browsers and their slugs (for `--browser`). |
+| `extension browsers` | Connected browsers: slug (for `--browser`), brand, version, and the profile name in quotes if one is set. |
 | `extension diagnostics` | The extension's recent log plus the daemon's relay state (including pending/rejected handshakes and fix line). Use it for bug reports. |
 | `extension enable` | Clear `<daemon dir>/backends` (including any older `extension,cdp` or `cdp` override) so the default (`extension,cdp` when paired), `BROWSER_CONTROL_BACKENDS`, or `~/.config/browser-control/backends` applies. |
 | `extension disable` | Write `cdp` to `<daemon dir>/backends` (DevTools only). |
@@ -50,6 +50,7 @@ If the extension doesn't connect:
 ## 3. Browsers and profiles
 
 - Each connected browser profile has a stable slug, such as `chrome-3a00d5` or `brave-91c2e4`. `extension browsers` lists them.
+- To tell two profiles of one browser apart, the user types a **Profile name** in the extension's Settings. `extension browsers` then ends that line with it, such as `"Work"`. `--browser` still takes the slug, not the name.
 - `nav <url> --browser <slug>` opens the new tab in that browser. Tab ids are bound to the browser that issued them. If that browser disconnects, its ids fail with `NO_ACTIVE_TARGET` instead of reaching another browser.
 - On `cdp`, `$BCD start beta`, `$BCD start chrome`, or `$BCD start brave` switches browsers and opens one if it is closed. The old connection stays parked, so switching back needs no new Allow click. Set a lasting default with `$BCD default <name>`.
 

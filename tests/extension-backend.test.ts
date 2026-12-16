@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InvokeResult, OperationHandler } from "@agent-software/core";
-import { applyNavBrowserScope, type NavBrowserScope } from "../daemon";
+import { applyNavBrowserScope, handleExtensionRoute, type NavBrowserScope } from "../daemon";
 import {
   CHUNK_MAX_DATA_BYTES,
   CLOSE_AUTH_REFUSED,
@@ -200,6 +200,7 @@ type MockConnectOpts = {
   maxChunkDataBytes?: number;
   manualRequests?: boolean;
   features?: string[];
+  profileName?: unknown;
 };
 
 async function connectMockExtension(
@@ -244,7 +245,7 @@ async function connectMockExtension(
 
   const welcomePromise = waitMessage(ws);
   const extProof = hmacHex(token, extProofMessage(port, relayNonce, extNonce));
-  ws.send(JSON.stringify({ type: "auth.response", proof: extProof }));
+  ws.send(JSON.stringify({ type: "auth.response", proof: extProof, profileName: opts.profileName }));
   const welcome = await welcomePromise;
 
   const receivedReqs: Array<{ id: number; op: string; params: Record<string, unknown> }> = [];
@@ -2596,5 +2597,85 @@ describe("pacing decisions over the relay", () => {
     expect(await ask({ id: 4, action: "clearWall", host: "b.test" })).toMatchObject({ ok: true, summary: { careful: [] } });
     expect(await ask({ id: 5, action: "setNatural", host: "a.test" })).toMatchObject({ ok: true, summary: { fast: [] } });
     expect(await ask({ id: 6, action: "turbo", host: "a.test" })).toMatchObject({ ok: false });
+  });
+});
+
+describe("profile name", () => {
+  async function startBackend() {
+    const token = randomBytes(32).toString("hex");
+    const backend = createExtensionBackend({ ...allocPortWindow(), token, waitConnectMs: 500 });
+    disposables.push(backend);
+    await backend.start!();
+    const browsersText = async () =>
+      (await handleExtensionRoute("browsers", backend, ["extension"], "/nonexistent")).text();
+    return { backend, token, port: backend.getPort()!, browsersText };
+  }
+  /** Messages on one socket are handled in order, so a pong means the rename before it was applied. */
+  async function rename(ws: WebSocket, name: unknown) {
+    const pong = waitFor(ws, (m) => m["type"] === "pong");
+    ws.send(JSON.stringify({ type: "profile", name }));
+    ws.send(JSON.stringify({ type: "ping" }));
+    await pong;
+  }
+
+  test("two profiles show their own names, and a rename or clear shows without a reconnect", async () => {
+    const { backend, token, port, browsersText } = await startBackend();
+    const work = await connectMockExtension(port, token, undefined, { profileId: "prof-a", profileName: "Work" });
+    await connectMockExtension(port, token, undefined, { profileId: "prof-b", profileName: "Home" });
+    const [a, b] = [browserSlugFor("Chrome", "prof-a"), browserSlugFor("Chrome", "prof-b")];
+    expect(await browsersText()).toBe(`${a} chrome Chrome v2.0.0 "Work"\n${b} chrome Chrome v2.0.0 "Home"\n`);
+
+    await rename(work.ws, "Office");
+    expect(await browsersText()).toBe(`${a} chrome Chrome v2.0.0 "Office"\n${b} chrome Chrome v2.0.0 "Home"\n`);
+    expect(backend.getConnectedBrowsers().map((x) => x.slug)).toEqual([a, b]);
+    expect(((await backend.status()) as { browsers: unknown[] }).browsers[0]).toMatchObject({ slug: a, profileName: "Office" });
+
+    await rename(work.ws, "");
+    expect(await browsersText()).toBe(`${a} chrome Chrome v2.0.0\n${b} chrome Chrome v2.0.0 "Home"\n`);
+  });
+
+  test("an older extension that sends no name connects and lists exactly as before", async () => {
+    const { backend, token, port, browsersText } = await startBackend();
+    await connectMockExtension(port, token, undefined, { profileId: "prof-old" });
+    const slug = browserSlugFor("Chrome", "prof-old");
+    expect(await browsersText()).toBe(`${slug} chrome Chrome v2.0.0\n`);
+    expect(backend.getConnectedBrowsers()).toEqual([
+      { slug, profileId: "prof-old", browser: "Chrome", extensionVersion: "2.0.0" },
+    ]);
+  });
+
+  test("hostile names are cleaned and capped, at connect and on rename", async () => {
+    const { backend, token, port, browsersText } = await startBackend();
+    const { ws } = await connectMockExtension(port, token, undefined, { profileName: "A\nchrome-ffffff\x1b[31m\u202e\u2028B" });
+    const name = () => backend.getConnectedBrowsers()[0]!.profileName;
+    expect(name()).toBe("Achrome-ffffff[31mB");
+    expect((await browsersText()).trimEnd().split("\n")).toHaveLength(1);
+    await rename(ws, "x".repeat(5_000));
+    expect(name()).toBe("x".repeat(40));
+    for (const bad of [42, null, { a: 1 }, ["Work"], true, " \n\t "]) {
+      await rename(ws, "Work");
+      expect(name()).toBe("Work");
+      await rename(ws, bad);
+      expect(name()).toBeUndefined();
+    }
+  });
+
+  test("a name sent without a valid proof is never stored or shown", async () => {
+    const { backend, port } = await startBackend();
+    const ws = openWs(`ws://127.0.0.1:${port}/extension`);
+    await waitOpen(ws);
+    const challenge = waitMessage(ws);
+    ws.send(
+      JSON.stringify({
+        type: "hello", profileId: "p", browser: "Chrome", version: "2.0.0", helpersVersion: PAGE_HELPERS_VERSION,
+        protocolVersion: PROTOCOL_VERSION, nonce: "ab".repeat(16), profileName: "Impostor",
+      }),
+    );
+    await challenge;
+    const closed = waitClose(ws);
+    ws.send(JSON.stringify({ type: "auth.response", proof: "00".repeat(32), profileName: "Impostor" }));
+    expect((await closed).code).toBe(CLOSE_AUTH_REFUSED);
+    expect(backend.getConnectedBrowsers()).toEqual([]);
+    expect(JSON.stringify(await backend.status())).not.toContain("Impostor");
   });
 });

@@ -1,7 +1,9 @@
 export const GROUP_COLORS = ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"];
 export const GROUP_NAME_MAX = 40;
+export const PROFILE_NAME_MAX = 40;
 
 export const DEFAULT_SETTINGS = {
+  profileName: "", // shown by `extension browsers`; empty = none
   tabGroupMode: "shared", // "shared" | "none"
   groupName: "Agents",
   groupColor: "blue",
@@ -22,7 +24,15 @@ export function normalizeGroupName(raw) {
   return name || DEFAULT_SETTINGS.groupName;
 }
 
+/** Same rules as `cleanProfileName` in src/backends/extension.ts. */
+export function normalizeProfileName(raw) {
+  if (typeof raw !== "string") return "";
+  const clean = raw.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, "").trim();
+  return [...clean].slice(0, PROFILE_NAME_MAX).join("").trim();
+}
+
 export function normalizeSettings(raw = {}) {
+  const profileName = normalizeProfileName(raw.profileName);
   const tabGroupMode = raw.tabGroupMode === "none" ? "none" : "shared";
   const groupName = normalizeGroupName(raw.groupName);
   const groupColor = GROUP_COLORS.includes(raw.groupColor) ? raw.groupColor : DEFAULT_SETTINGS.groupColor;
@@ -35,5 +45,5 @@ export function normalizeSettings(raw = {}) {
         ? Number(rawIdle)
         : DEFAULT_SETTINGS.idleCleanupMinutes;
   const muteAgentTabs = raw.muteAgentTabs === true;
-  return { tabGroupMode, groupName, groupColor, autoCollapse, idleCleanupMinutes, muteAgentTabs };
+  return { profileName, tabGroupMode, groupName, groupColor, autoCollapse, idleCleanupMinutes, muteAgentTabs };
 }
