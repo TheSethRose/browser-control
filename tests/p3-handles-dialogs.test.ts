@@ -87,6 +87,16 @@ function makeFakeChrome({
     },
   };
 
+  const makeEvent = <T>() => {
+    const listeners = new Set<(arg: T) => void>();
+    return {
+      addListener: (fn: (arg: T) => void) => void listeners.add(fn),
+      removeListener: (fn: (arg: T) => void) => void listeners.delete(fn),
+      emit: (arg: T) => listeners.forEach((fn) => fn(arg)),
+      listeners,
+    };
+  };
+
   const chrome = {
     runtime: { id: extensionId },
     storage: {
@@ -94,6 +104,7 @@ function makeFakeChrome({
       local: makeStorage(localStore),
     },
     windows: {
+      onFocusChanged: makeEvent<number>(),
       async getLastFocused(_opts?: unknown) {
         const id = lastFocusedWindowId ?? [...winMap.values()].find((w) => w.focused)?.id;
         if (id === undefined || !winMap.has(id)) throw new Error("No window");
@@ -114,14 +125,17 @@ function makeFakeChrome({
         record("windows.update", windowId, patch);
         const w = winMap.get(windowId);
         if (!w) throw new Error(`No window ${windowId}`);
+        const gainsFocus = patch.focused === true && !w.focused;
         if (patch.focused === true) {
           for (const other of winMap.values()) other.focused = false;
         }
         Object.assign(w, patch);
+        if (gainsFocus) chrome.windows.onFocusChanged.emit(windowId);
         return { ...w };
       },
     },
     tabs: {
+      onActivated: makeEvent<{ tabId: number; windowId: number }>(),
       async get(tabId: number) {
         const t = tabMap.get(tabId);
         if (!t) throw new Error(`No tab ${tabId}`);
@@ -139,10 +153,12 @@ function makeFakeChrome({
         const t = tabMap.get(tabId);
         if (!t) throw new Error(`No tab ${tabId}`);
         if (patch["active"] === true) {
+          const changes = !t.active;
           for (const other of tabMap.values()) {
             if (other.windowId === t.windowId) other.active = false;
           }
           t.active = true;
+          if (changes) chrome.tabs.onActivated.emit({ tabId, windowId: t.windowId });
         }
         return { ...t };
       },
@@ -884,6 +900,135 @@ describe("handoff end refocuses user's previous tab and re-collapses Agents grou
     expect(res2).toBeNull();
     expect(multiWin.winMap.get(3)?.focused).toBe(true);
     expect(multiWin.winMap.get(1)?.focused).toBe(false);
+  });
+
+  // Windows: 1 = user's window, 2 = second window, 3 = bystander. Tab 20 is the handoff tab.
+  async function startHandoff(previousWindowId: 1 | 2) {
+    const fake = makeFakeChrome({
+      windows: [1, 2, 3].map((id) => ({ id, type: "normal", state: "normal", focused: id === previousWindowId })),
+      tabs: [
+        { id: 10, windowId: previousWindowId, url: "https://user.test", active: true, groupId: -1 },
+        { id: 20, windowId: 2, url: "https://agent.test", active: previousWindowId !== 2, groupId: -1 },
+        { id: 21, windowId: 2, url: "https://agent-2.test", active: false, groupId: -1 },
+        { id: 22, windowId: 2, url: "https://mail.test", active: false, groupId: -1 },
+        { id: 30, windowId: 3, url: "https://other.test", active: true, groupId: -1 },
+      ],
+    });
+    const wg = createWindowGroups({
+      chrome: fake.chrome,
+      getSettings: () => ({ tabGroupMode: "shared", autoCollapse: true }),
+      isAgentTab: (id: number) => id === 20 || id === 21,
+    });
+    const groupId = (await wg.addTabToAgentGroup(20))!;
+    await wg.addTabToAgentGroup(21);
+    const prev = await wg.captureActiveTabForRestore(20);
+    expect(prev).toEqual({ tabId: 10, windowId: previousWindowId });
+    await wg.expandGroupForTab(20);
+    expect(fake.groupMap.get(groupId)?.collapsed).toBe(false);
+    const callsBefore = fake.calls.length;
+    const moves = () =>
+      fake.calls.slice(callsBefore).filter((c) => c.api === "tabs.update" || c.api === "windows.update");
+    return { fake, groupId, moves, restore: () => wg.restoreAfterHandoff(20, prev) };
+  }
+
+  /** Runs `act` once, after Chrome answers the nth matching call but before the caller sees the answer. */
+  function afterAnswer(chrome: any, names: string[], nth: number, act: () => Promise<unknown>) {
+    const state = { seen: 0, fired: false, firedOn: "" };
+    for (const name of names) {
+      const [ns, method] = name.split(".") as [string, string];
+      const original = chrome[ns][method];
+      chrome[ns][method] = async (...args: unknown[]) => {
+        const result = await original(...args);
+        if (!state.fired && ++state.seen === nth) {
+          state.fired = true;
+          state.firedOn = name;
+          await act();
+        }
+        return result;
+      };
+    }
+    return state;
+  }
+
+  const ALL_CALLS = [
+    "tabs.get", "tabs.query", "tabs.update",
+    "windows.get", "windows.getLastFocused", "windows.update",
+    "tabGroups.query", "tabGroups.update",
+  ];
+
+  for (const [layout, previousWindowId] of [["same window", 2], ["cross-window", 1]] as const) {
+    for (const kind of ["tab", "window"] as const) {
+      const userSwitch = (chrome: any) =>
+        kind === "tab"
+          ? chrome.tabs.update(22, { active: true })
+          : chrome.windows.update(3, { focused: true });
+
+      test(`#22 ${layout}: a user ${kind} switch at any await of the restore is left alone`, async () => {
+        const broken: string[] = [];
+        let points = 0;
+        for (let nth = 1; ; nth++) {
+          const { fake, groupId, moves, restore } = await startHandoff(previousWindowId);
+          let movesAtSwitch = 0;
+          const { update: updateTab } = fake.chrome.tabs;
+          const { update: focusWindow } = fake.chrome.windows;
+          const raw = { tabs: { update: updateTab }, windows: { update: focusWindow } };
+          const state = afterAnswer(fake.chrome, ALL_CALLS, nth, async () => {
+            await userSwitch(raw);
+            movesAtSwitch = moves().length;
+          });
+          await restore();
+          if (!state.fired) break;
+          points++;
+          const stayed = kind === "tab" ? fake.tabMap.get(22)?.active : fake.winMap.get(3)?.focused;
+          if (!stayed || moves().length !== movesAtSwitch) broken.push(`await ${nth}: user was moved`);
+          const agentTabActive = fake.tabMap.get(20)?.active || fake.tabMap.get(21)?.active;
+          const collapsed = fake.groupMap.get(groupId)?.collapsed;
+          if (collapsed && agentTabActive) broken.push(`await ${nth}: collapse hid the active tab`);
+          // A tab switch after the collapse decision (tabs.query) is collapsed by onActivated, not wired here.
+          if (!collapsed && !agentTabActive && state.firedOn !== "tabs.query") broken.push(`await ${nth}: not collapsed`);
+          if (fake.chrome.tabs.onActivated.listeners.size || fake.chrome.windows.onFocusChanged.listeners.size) {
+            broken.push(`await ${nth}: leaked listener`);
+          }
+        }
+        expect(broken).toEqual([]);
+        expect(points).toBeGreaterThanOrEqual(6);
+      });
+    }
+
+    test(`#22 ${layout}: a restore with no user switch completes and drops its listeners`, async () => {
+      const { fake, groupId, restore } = await startHandoff(previousWindowId);
+      expect(await restore()).toEqual({ restoredTabId: 10, restoredWindowId: previousWindowId });
+      expect(fake.tabMap.get(10)?.active).toBe(true);
+      expect(fake.winMap.get(previousWindowId)?.focused).toBe(true);
+      // In the cross-window case tab 20 is still its window's active tab, so collapsing would switch tabs.
+      expect(fake.groupMap.get(groupId)?.collapsed).toBe(previousWindowId === 2);
+      expect(fake.chrome.tabs.onActivated.listeners.size).toBe(0);
+      expect(fake.chrome.windows.onFocusChanged.listeners.size).toBe(0);
+    });
+  }
+
+  test("#22: the handoff window gaining focus during the restore does not cancel it", async () => {
+    const { fake, restore } = await startHandoff(1);
+    afterAnswer(fake.chrome, ["windows.getLastFocused"], 1, async () => fake.chrome.windows.onFocusChanged.emit(2));
+    expect(await restore()).toEqual({ restoredTabId: 10, restoredWindowId: 1 });
+  });
+
+  test("#22: a failed tab activation does not focus the previous window", async () => {
+    const { fake, moves, restore } = await startHandoff(1);
+    fake.chrome.tabs.update = async () => {
+      throw new Error("Tabs cannot be edited right now (user may be dragging a tab).");
+    };
+    expect(await restore()).toBeNull();
+    expect(moves()).toEqual([]);
+  });
+
+  test("#22: the group stays open when the user picks one of its tabs during cleanup", async () => {
+    const { fake, groupId, restore } = await startHandoff(2);
+    const pickGroupTab = fake.chrome.tabs.update;
+    afterAnswer(fake.chrome, ["tabs.update"], 1, () => pickGroupTab(21, { active: true }));
+    await restore();
+    expect(fake.tabMap.get(21)?.active).toBe(true);
+    expect(fake.groupMap.get(groupId)?.collapsed).toBe(false);
   });
 });
 
