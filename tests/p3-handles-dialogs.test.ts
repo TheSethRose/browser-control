@@ -1411,6 +1411,80 @@ describe("background.js resolveBcNode & runBcSilent review fixes (S1, S3, S6, S7
     });
   });
 
+  for (const where of ["light", "shadow", "nested shadow"] as const) {
+    test(`resolves and cleans up a ${where} input in a cross-origin iframe's child session`, async () => {
+      const ATTR = "data-bc-resolve";
+      class El {
+        attrs = new Map<string, string>();
+        isConnected = true;
+        shadowRoot: unknown = null;
+        getAttribute = (k: string) => this.attrs.get(k) ?? null;
+        setAttribute = (k: string, v: string) => void this.attrs.set(k, v);
+        removeAttribute = (k: string) => void this.attrs.delete(k);
+      }
+      const rootOf = (els: El[], host?: El) => ({
+        host,
+        querySelectorAll: (sel: string) => (sel === "*" ? els : els.filter((e) => e.attrs.has(ATTR))),
+      });
+      const input = new El();
+      const stale = new El();
+      stale.setAttribute(ATTR, "bc-1-expired");
+      // A form whose control is named "shadowRoot" must not break the walk.
+      const clobbered = new El();
+      clobbered.shadowRoot = new El();
+      const depth = { light: 0, shadow: 1, "nested shadow": 2 }[where];
+      let els = [input, stale];
+      for (let i = 0; i < depth; i++) {
+        const host = new El();
+        host.shadowRoot = rootOf(els, host);
+        els = [host];
+      }
+      const doc = rootOf([clobbered, ...els]);
+
+      const cdp: Array<{ method: string; sessionId?: string; params: Record<string, unknown> }> = [];
+      const env = makeBackgroundChrome({
+        executeScript: async (details) => {
+          const d = details as { func: (...args: unknown[]) => unknown; args?: unknown[] };
+          const g = globalThis as Record<string, unknown>;
+          const prev = { document: g["document"], __bc: g["__bc"] };
+          g["document"] = doc;
+          g["__bc"] = { el: (ref: string) => (ref === "e2" ? input : null) };
+          try {
+            return [{ result: d.func(...(d.args ?? [])) }];
+          } finally {
+            for (const [k, v] of Object.entries(prev)) {
+              if (v === undefined) delete g[k];
+              else g[k] = v;
+            }
+          }
+        },
+        sendCommand: async (target, method, params) => {
+          const p = (params ?? {}) as Record<string, unknown>;
+          if (method.startsWith("DOM.")) cdp.push({ method, sessionId: target.sessionId, params: p });
+          if (method === "DOM.getDocument") {
+            if (!p["pierce"]) return { root: { nodeId: 1 } };
+            expect(stale.attrs.has(ATTR)).toBe(false);
+            let node: Record<string, unknown> = { nodeId: 42, attributes: ["type", "file", ATTR, input.getAttribute(ATTR)] };
+            for (let i = 0; i < depth; i++) node = { nodeId: 10 + i, shadowRoots: [{ nodeId: 20 + i, children: [node] }] };
+            return { root: { nodeId: 2, children: [{ nodeId: 3, attributes: [ATTR, "bc-1-other"] }, node] } };
+          }
+          if (method === "DOM.querySelector") return { nodeId: depth === 0 ? 42 : 0 };
+          if (method === "DOM.resolveNode") return { object: { objectId: `obj-${p["nodeId"]}` } };
+          return {};
+        },
+      });
+
+      await withBackgroundModule(`oopif-${where.replace(" ", "-")}`, env.fullChrome, async (bg) => {
+        const resolved = await bg.resolveBcNode(7, "e2", { mode: "ref", frameId: 5, sessionId: "child-1" });
+        expect(resolved).toEqual({ nodeId: 42, objectId: "obj-42" });
+      });
+      expect(cdp.every((c) => c.sessionId === "child-1")).toBe(true);
+      expect(cdp.filter((c) => c.params["pierce"]).length).toBe(depth === 0 ? 0 : 1);
+      expect(input.attrs.has(ATTR)).toBe(false);
+      expect(stale.attrs.has(ATTR)).toBe(false);
+    });
+  }
+
   test("S6: in-flight dialog whose message contains 'cannot access' reports DIALOG_OPEN, not RESTRICTED_PAGE", async () => {
     const env = makeBackgroundChrome({
       executeScript: () => new Promise(() => {}),
