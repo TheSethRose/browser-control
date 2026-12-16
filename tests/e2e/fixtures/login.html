@@ -1,0 +1,49 @@
+<!doctype html><html><head><meta charset="utf-8"><title>E2E Login</title>
+<style>
+  input { box-sizing: border-box; width: 320px; height: 30px; }
+  form { position: fixed; left: 16px; top: 16px; display: grid; gap: 8px; }
+  #username { order: 1; }
+  /* The menu opens under the username field, right over the handoff card in the bottom right corner. */
+  .over-card form { left: auto; top: auto; right: 16px; bottom: 196px; }
+</style></head>
+<body>
+<div id="login"><form onsubmit="return false">
+  <input id="username" aria-label="Username" autocomplete="username">
+  <input id="password" type="password" aria-label="Password" autocomplete="current-password">
+</form></div>
+<script>
+  const opts = new URLSearchParams(location.search);
+  document.body.className = opts.get("at");
+  if (opts.has("modal")) {
+    const dialog = document.createElement("dialog");
+    dialog.append(document.querySelector("form"));
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+  // Every time a popover goes (back) on top it fires `toggle`, so these count re-stacking.
+  window.__restacks = { card: 0, menu: 0 };
+  addEventListener("toggle", (e) => {
+    if (e.newState === "open" && e.target.hasAttribute("popover")) {
+      __restacks[e.target.hasAttribute("data-bc-handoff-host") ? "card" : "menu"]++;
+    }
+  }, true);
+  window.__filled = {};
+  addEventListener("input", (e) => (__filled[e.target.id] = e.target.value));
+  addEventListener("change", (e) => (__filled[e.target.id + "Changed"] = true));
+  window.__menuState = () => {
+    const menu = document.querySelector("[popover]:not([data-bc-handoff-host])");
+    const r = menu?.getBoundingClientRect();
+    const x = r ? r.left + r.width / 2 : 0;
+    const y = r ? r.top + r.height / 2 : 0;
+    const card = document.querySelector("[data-bc-handoff-host]");
+    return {
+      open: !!menu, x, y, onTop: !!menu && document.elementFromPoint(x, y) === menu,
+      // The card is 320 px wide, 16 px from the bottom right corner.
+      overCard: !!r && r.right > innerWidth - 336 && r.bottom > innerHeight - 100,
+      card: !!card, focus: document.activeElement?.id ?? "", restacks: { ...__restacks },
+      gaveUp: document.documentElement.dataset.pmGaveUp === "true",
+      refreshes: Number(document.documentElement.dataset.pmRefreshes ?? 0),
+    };
+  };
+</script>
+</body></html>
