@@ -1,0 +1,10 @@
+<!doctype html><html><head><meta charset="utf-8"><title>E2E Payment</title></head>
+<body>
+<h1>Add card</h1>
+<form onsubmit="event.preventDefault(); window.__submitted=(window.__submitted||0)+1;">
+  <label for="num">Card number</label><input id="num" autocomplete="cc-number">
+  <label for="exp">Expiration date</label><input id="exp">
+  <label for="cvv">CVV</label><input id="cvv">
+  <button type="submit">Submit</button>
+</form>
+</body></html>

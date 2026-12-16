@@ -358,6 +358,7 @@ async function main(): Promise<number> {
         if (path === "/challenge") return new Response(read("challenge.html"), { ...html, status: 403 });
         if (path === "/challenge-wall") return new Response(read("challenge-wall.html"), html);
         if (path === "/popup") return new Response(read("popup.html"), html);
+        if (path === "/payment") return new Response(read("payment.html"), html);
         if (path === "/pacing") return new Response(read("pacing.html"), html);
         if (path === "/pacing-short") return new Response(read("pacing-short.html"), html);
         if (path === "/pacing-long") return new Response(read("pacing-long.html"), html);
@@ -671,6 +672,53 @@ async function main(): Promise<number> {
         const timingOut = await bc(["timing", "--last", "5"]);
         record("timing-log", /# timing: \d+ commands?/.test(timingOut) && /typing/.test(timingOut), timingOut);
         if (longTab) await bc(["close", longTab]);
+      },
+      "payment-approval": async () => {
+        // Payment fields stay empty until the user clicks Allow in the real popup; then they fill, unread.
+        await bc(["call", "clear_target"]);
+        const opened = await check("payment-nav", ["nav", `${base}/payment`], /E2E Payment/);
+        const tab = /"targetId":"(extension:[^"]+)"/.exec(opened)?.[1];
+        const at = tab ? [tab] : [];
+        const host = new URL(base).host;
+        const fields = JSON.stringify({ "Card number": "4242424242424242", "Expiration date": "12/30", CVV: "937" });
+        const values = "['num','exp','cvv'].map(i=>document.getElementById(i).value).join('|')";
+        await check("payment-asks-first", ["fill", fields, ...at], /NEEDS_APPROVAL: payment field on \S+\. Nothing was typed/);
+        await checkEval("payment-empty-before", `'['+${values}+']'`, /\[\|\|\]/);
+        await check("payment-still-asks", ["type", "CVV", "937", ...at], /NEEDS_APPROVAL/);
+        const targets = (await devtools.send("Target.getTargets")).targetInfos as Array<{ type: string; url: string }>;
+        const origin = /^chrome-extension:\/\/[a-p]{32}/.exec(targets.find((x) => x.type === "service_worker")?.url ?? "")?.[0];
+        const { targetId } = await devtools.send("Target.createTarget", { url: `${origin}/popup.html`, background: true });
+        const { sessionId } = await devtools.send("Target.attachToTarget", { targetId, flatten: true });
+        await sleep(1000);
+        // Waits for a button with this label in `box`, clicks it, and returns the box text from before the click.
+        const press = async (box: string, label: string): Promise<string> =>
+          String(
+            (
+              await devtools.send(
+                "Runtime.evaluate",
+                {
+                  expression: `(async()=>{for(let i=0;i<20;i++){const el=document.getElementById(${JSON.stringify(box)});const b=[...el.querySelectorAll('button')].find(x=>x.textContent.trim()===${JSON.stringify(label)});if(b){const t=el.textContent;b.click();await new Promise(r=>setTimeout(r,800));return t;}await new Promise(r=>setTimeout(r,250));}return 'no button';})()`,
+                  awaitPromise: true,
+                  returnByValue: true,
+                },
+                sessionId,
+              )
+            )?.result?.value ?? "",
+          );
+        const card = await press("pacingRequests", "Allow");
+        record("payment-popup-card", card.includes(`fill in payment details on ${host}`), card);
+        const filled = await check("payment-fills-after-allow", ["fill", fields, ...at], /3\. /);
+        record("payment-fill-complete", !/FAILED|STOPPED|NEEDS_APPROVAL/.test(filled), filled);
+        await checkEval("payment-values", values, /4242424242424242\|12\/30\|937/);
+        const seen = `${filled}\n${await bc(["value", "CVV", ...at])}\n${await bc(["snap", ...at])}`;
+        record("payment-never-read-back", !/4242424242424242|937|12\/30/.test(seen), seen);
+        await checkEval("payment-not-submitted", "'n='+(window.__submitted||0)", /n=0/);
+        const rows = await press("pacingRows", "Stop");
+        record("payment-stop-row", rows.includes("Payment details allowed until"), rows);
+        await check("payment-asks-after-stop", ["type", "CVV", "937", ...at], /NEEDS_APPROVAL/);
+        await press("pacingRequests", "Deny");
+        await devtools.send("Target.closeTarget", { targetId }).catch(() => {});
+        if (tab) await bc(["close", tab]);
       },
       "site-pacing": async () => {
         // A captcha wall makes its host careful: `pace status` says so, and a --fast command there is slowed anyway.

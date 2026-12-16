@@ -134,7 +134,7 @@ function renderPacing(summary) {
     ...view.cards.map((c) => {
       const card = node("div", "card");
       const actions = node("div", "actions");
-      actions.append(decisionButton("Allow", "primary", "approveFast", c.host), decisionButton("Deny", "", "denyFast", c.host));
+      actions.append(decisionButton("Allow", "primary", c.allow, c.host), decisionButton("Deny", "", c.deny, c.host));
       card.append(node("div", "grow title host", c.text), actions);
       return card;
     }),

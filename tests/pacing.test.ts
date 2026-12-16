@@ -5,15 +5,19 @@ import { join } from "node:path";
 import { normalizeSite } from "../src/notes";
 import {
   agentSetNatural,
+  applyUserDecision,
   carefulUntil,
   effectiveLevel,
   emptyPacing,
   loadPacing,
   onPacingChange,
+  pacingSummary,
   parsePacing,
+  paymentAllowed,
   prunePacing,
   recordWall,
   requestFast,
+  requestPayment,
   runPaceCommand,
   setCareful,
   type PacingState,
@@ -151,6 +155,37 @@ describe("pace command", () => {
     expect(loadPacing(file)).toEqual(emptyPacing());
     expect(pace({ sub: "careful", site: "a.test", hours: "-1" }).ok).toBe(false);
     expect(pace({ sub: "careful" }).ok).toBe(false);
+  });
+});
+
+describe("payment approval", () => {
+  const M = 60_000;
+  const asked = requestPayment(emptyPacing(), "shop.test", NOW);
+
+  test("a request opens nothing; Allow opens that host for 10 minutes; Deny or Stop closes it", () => {
+    expect(paymentAllowed(asked, "shop.test", NOW)).toBe(false);
+    expect(pacingSummary(asked, NOW).paymentRequests.map((r) => r.host)).toEqual(["shop.test"]);
+    const ok = applyUserDecision(asked, "approvePayment", "shop.test", NOW);
+    expect(paymentAllowed(ok, "shop.test", NOW + 9 * M)).toBe(true);
+    expect(paymentAllowed(ok, "shop.test", NOW + 10 * M)).toBe(false);
+    expect(paymentAllowed(ok, "other.test", NOW)).toBe(false);
+    expect(pacingSummary(ok, NOW).paymentRequests).toEqual([]);
+    // Asking again during the window must not end it.
+    expect(requestPayment(ok, "shop.test", NOW + M)).toBe(ok);
+    expect(applyUserDecision(ok, "denyPayment", "shop.test", NOW).payments).toEqual({});
+  });
+
+  test("Allow without a live request does nothing, and stale entries are pruned", () => {
+    expect(applyUserDecision(emptyPacing(), "approvePayment", "shop.test", NOW).payments).toEqual({});
+    expect(paymentAllowed(applyUserDecision(asked, "approvePayment", "shop.test", NOW + 2 * H), "shop.test", NOW + 2 * H)).toBe(false);
+    expect(prunePacing(asked, NOW + 2 * H).payments).toEqual({});
+    expect(prunePacing(asked, NOW + M).payments).toEqual(asked.payments);
+  });
+
+  test("a malformed or far-future approval in the file never counts", () => {
+    const read = parsePacing({ payments: { a: { at: at(0), until: "soon" }, b: { at: at(0), until: at(24 * H) }, c: 1 } });
+    expect(Object.keys(read.payments)).toEqual(["b"]);
+    expect(paymentAllowed(read, "b", NOW)).toBe(false);
   });
 });
 

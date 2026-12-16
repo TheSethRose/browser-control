@@ -687,8 +687,8 @@ describe("text --scroll pace", () => {
     expect(source).toContain("Number.isFinite(factor) ? Math.round(height * factor) : Math.max(200");
   });
 
-  test("helpers v15 ship the attach-free chars reader, stay plain JavaScript, and match the extension copy", () => {
-    expect(PAGE_HELPERS_VERSION).toBe(15);
+  test("helpers v16 ship the attach-free chars reader, stay plain JavaScript, and match the extension copy", () => {
+    expect(PAGE_HELPERS_VERSION).toBe(16);
     expect(PAGE_HELPERS_SOURCE).toContain("scrollRead, text, chars,");
     expect(PAGE_HELPERS_SOURCE).toContain("opts.scrollPace");
     expect(PAGE_HELPERS_SOURCE).toContain("planOf('glides')");

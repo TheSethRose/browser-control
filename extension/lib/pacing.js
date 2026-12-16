@@ -1,6 +1,6 @@
 // Site pacing in the popup: the daemon's summary in, the user's decisions out (src/pacing.ts on the daemon side).
 
-export const DECISIONS = ["approveFast", "denyFast", "setNatural", "clearWall"];
+export const DECISIONS = ["approveFast", "denyFast", "setNatural", "clearWall", "approvePayment", "denyPayment"];
 export const MAX_REQUEST_CARDS = 3;
 const HOST_RE = /^[a-z0-9.-]+(?::\d{1,5})?$/;
 
@@ -24,15 +24,27 @@ export function normalizePacingSummary(raw) {
   const careful = list(s.careful)
     .map((c) => ({ host: host(c?.host), until: time(c?.until) }))
     .filter((c) => c.host && c.until);
-  return { requests, fast, careful };
+  const paymentRequests = list(s.paymentRequests)
+    .map((r) => ({ host: host(r?.host), at: time(r?.at) }))
+    .filter((r) => r.host && r.at)
+    .sort((a, b) => b.at - a.at)
+    .slice(0, MAX_REQUEST_CARDS);
+  const payments = list(s.payments)
+    .map((p) => ({ host: host(p?.host), until: time(p?.until) }))
+    .filter((p) => p.host && p.until);
+  return { requests, fast, careful, paymentRequests, payments };
+}
+
+function clockText(untilMs, nowMs, locale) {
+  const until = new Date(untilMs);
+  const sameDay = until.toDateString() === new Date(nowMs).toDateString();
+  const clock = until.toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
+  return sameDay ? clock : `${until.toLocaleDateString(locale, { month: "short", day: "numeric" })}, ${clock}`;
 }
 
 /** "Slowed until 3:40 PM", with the date when it is not today. */
 export function slowedUntilText(untilMs, nowMs = Date.now(), locale = undefined) {
-  const until = new Date(untilMs);
-  const sameDay = until.toDateString() === new Date(nowMs).toDateString();
-  const clock = until.toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" });
-  return `Slowed until ${sameDay ? clock : `${until.toLocaleDateString(locale, { month: "short", day: "numeric" })}, ${clock}`}`;
+  return `Slowed until ${clockText(untilMs, nowMs, locale)}`;
 }
 
 /** What the popup draws: request cards for the Main view, non-default site rows for Settings. */
@@ -40,8 +52,14 @@ export function pacingView(summary, nowMs = Date.now(), locale = undefined) {
   const s = normalizePacingSummary(summary);
   const slowed = new Set(s.careful.map((c) => c.host));
   return {
-    cards: s.requests.map((r) => ({ host: r.host, text: `Agent asks: fast mode on ${r.host}` })),
+    cards: [
+      ...s.paymentRequests.map((r) => ({ host: r.host, text: `Agent asks: fill in payment details on ${r.host} (10 minutes)`, allow: "approvePayment", deny: "denyPayment" })),
+      ...s.requests.map((r) => ({ host: r.host, text: `Agent asks: fast mode on ${r.host}`, allow: "approveFast", deny: "denyFast" })),
+    ],
     rows: [
+      ...s.payments
+        .filter((p) => p.until > nowMs)
+        .map((p) => ({ host: p.host, status: `Payment details allowed until ${clockText(p.until, nowMs, locale)}`, button: "Stop", action: "denyPayment" })),
       ...s.fast.filter((h) => !slowed.has(h)).map((h) => ({ host: h, status: "Fast", button: "Remove", action: "setNatural" })),
       ...s.careful.map((c) => ({ host: c.host, status: slowedUntilText(c.until, nowMs, locale), button: "Clear", action: "clearWall" })),
     ],
