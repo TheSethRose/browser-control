@@ -5,7 +5,8 @@ skill wrapper (`.agents/skills/browser-control/scripts/browser-control-daemon`) 
 local fixture pages in `fixtures/`.
 
 It covers shadow DOM, two cross-origin iframes with the same URL (each input typed and read back),
-a file input, a `target="_blank"` popup, `alert` and `confirm` (accept and dismiss), a hash link, a
+a file input (on the page, and in cross-origin iframes both in the light DOM and in a nested shadow
+root), a `target="_blank"` popup, `alert` and `confirm` (accept and dismiss), a hash link, a
 simulated Cloudflare/Turnstile challenge (`CHALLENGE:` output), `handoff` (timeout clears the card;
 a person can still focus and type into a page input while the card is showing, then a trusted click
 on Continue returns `handoff: done`; Continue also works while a modal dialog is open), restricted `chrome://` pages (refuses with `EXTENSION_ONLY`

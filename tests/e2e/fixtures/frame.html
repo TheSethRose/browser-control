@@ -6,4 +6,18 @@
   input.setAttribute("aria-label", label);
   input.id = "fi";
   document.body.appendChild(input);
+  // Frame A's file input sits in a nested shadow root, frame B's in the light DOM. The page reports
+  // the file it received, and whether the resolver's marker was still on the input.
+  const frame = label.slice(0, -" input".length);
+  let root = document.body.appendChild(document.createElement("div"));
+  if (window.name === "a") {
+    const outer = root.attachShadow({ mode: "open" });
+    root = outer.appendChild(document.createElement("div")).attachShadow({ mode: "open" });
+  }
+  root.innerHTML = `<input type="file" aria-label="${frame} file"><input aria-label="${frame} received" readonly>`;
+  const [file, received] = root.querySelectorAll("input");
+  file.addEventListener("change", async () => {
+    const marker = file.hasAttribute("data-bc-resolve") ? "marked" : "clean";
+    received.value = `${file.files[0].name} ${(await file.files[0].text()).length} ${marker}`;
+  });
 </script></body></html>

@@ -992,10 +992,52 @@ async function runBcSteps(tabId, steps, target, isCancelled = () => false, onRun
   return payload.values;
 }
 
+// Injected, so it must stay self-contained. Removes `tok` and expired markers, including inside open
+// shadow roots, then stamps `ref` with `tok` unless `ref` is null.
+function resolveMarkerInPage(ref, tok, refMode) {
+  try {
+    const now = Date.now();
+    const roots = [document];
+    for (const root of roots) {
+      for (const el of root.querySelectorAll("[data-bc-resolve]")) {
+        const val = el.getAttribute("data-bc-resolve") || "";
+        const m = /^bc-(\d+)-/.exec(val);
+        if (val === tok || !m || Number(m[1]) <= now) el.removeAttribute("data-bc-resolve");
+      }
+      for (const el of root.querySelectorAll("*")) {
+        // A form control named "shadowRoot" shadows the property on its form; only a real root points back.
+        if (el.shadowRoot?.host === el) roots.push(el.shadowRoot);
+      }
+    }
+    if (ref === null) return { ok: true };
+    const el = refMode ? globalThis.__bc?.el(ref) : document.querySelector(ref);
+    if (!el || !el.isConnected) return { ok: false, error: refMode ? `STALE_REF: ${ref} not found` : `NO_MATCH: ${ref} not found` };
+    el.setAttribute("data-bc-resolve", tok);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+}
+
+function findMarkedNodeId(root, marker) {
+  const stack = root ? [root] : [];
+  while (stack.length) {
+    const node = stack.pop();
+    const attrs = node.attributes || [];
+    const at = attrs.indexOf("data-bc-resolve");
+    if (at >= 0 && attrs[at + 1] === marker) return node.nodeId;
+    for (const child of node.children || []) stack.push(child);
+    for (const shadow of node.shadowRoots || []) stack.push(shadow);
+    if (node.contentDocument) stack.push(node.contentDocument);
+  }
+  return undefined;
+}
+
 // Bridge a ref or selector from the silent ISOLATED world to a CDP objectId for upload and styles.
 // Primary: Runtime.enable + exact chrome-extension://<runtime.id> content-script context + Runtime.evaluate(uniqueContextId, returnByValue:false).
 // Works inside open shadow roots without touching the DOM.
-// Fallback: one-shot data-bc-resolve attribute stamp + DOM.querySelector (used only if context lookup fails).
+// Fallback: one-shot data-bc-resolve attribute stamp + DOM.querySelector, then a pierced tree search for shadow roots.
+// Used when the context lookup fails, which is always the case for out-of-process iframes.
 export async function resolveBcNode(tabId, refOrSelector, opts = {}) {
   assertTabAllowed(tabId);
   const target = String(refOrSelector ?? "").trim();
@@ -1097,7 +1139,7 @@ export async function resolveBcNode(tabId, refOrSelector, opts = {}) {
     }
   }
 
-  // Fallback: one-shot data-bc-resolve stamp + DOM.querySelector (does not pierce shadow roots).
+  // Fallback: one-shot data-bc-resolve stamp + DOM.querySelector.
   assertTabAllowed(tabId);
   const markerTtlMs = Number(opts.markerTtlMs) > 0 ? Number(opts.markerTtlMs) : RESOLVE_MARKER_TTL_MS;
   const expiresAt = Date.now() + markerTtlMs;
@@ -1105,22 +1147,7 @@ export async function resolveBcNode(tabId, refOrSelector, opts = {}) {
   const stamped = await chrome.scripting.executeScript({
     target: scriptTarget(tabId, opts.frameId),
     world: "ISOLATED",
-    func: (ref, tok, refMode) => {
-      try {
-        const now = Date.now();
-        for (const stale of document.querySelectorAll("[data-bc-resolve]")) {
-          const val = stale.getAttribute("data-bc-resolve") || "";
-          const m = /^bc-(\d+)-/.exec(val);
-          if (!m || Number(m[1]) <= now) stale.removeAttribute("data-bc-resolve");
-        }
-        const el = refMode ? globalThis.__bc?.el(ref) : document.querySelector(ref);
-        if (!el || !el.isConnected) return { ok: false, error: refMode ? `STALE_REF: ${ref} not found` : `NO_MATCH: ${ref} not found` };
-        el.setAttribute("data-bc-resolve", tok);
-        return { ok: true };
-      } catch (err) {
-        return { ok: false, error: String(err && err.message ? err.message : err) };
-      }
-    },
+    func: resolveMarkerInPage,
     args: [target, marker, isRef],
   });
   const res = stamped?.[0]?.result;
@@ -1137,27 +1164,24 @@ export async function resolveBcNode(tabId, refOrSelector, opts = {}) {
       { nodeId: rootId, selector: `[data-bc-resolve="${marker}"]` },
       session,
     );
-    if (!q?.nodeId) throw new Error(`NO_MATCH: CDP could not locate ${target}`);
+    let nodeId = q?.nodeId;
+    if (!nodeId) {
+      // DOM.querySelector stops at shadow roots.
+      const pierced = await debuggerHub.sendCommand(tabId, "DOM.getDocument", { depth: -1, pierce: true }, session);
+      nodeId = findMarkedNodeId(pierced?.root, marker);
+    }
+    if (!nodeId) throw new Error(`NO_MATCH: CDP could not locate ${target}`);
     if (Date.now() > expiresAt) throw new Error(`NO_MATCH: resolve marker expired for ${target}`);
-    const resolved = await debuggerHub.sendCommand(tabId, "DOM.resolveNode", { nodeId: q.nodeId }, session);
-    return { nodeId: q.nodeId, objectId: resolved?.object?.objectId };
+    const resolved = await debuggerHub.sendCommand(tabId, "DOM.resolveNode", { nodeId }, session);
+    return { nodeId, objectId: resolved?.object?.objectId };
   } finally {
     if (tabAllowed(tabId)) {
       await chrome.scripting
         .executeScript({
           target: scriptTarget(tabId, opts.frameId),
           world: "ISOLATED",
-          func: (tok) => {
-            const now = Date.now();
-            for (const el of document.querySelectorAll("[data-bc-resolve]")) {
-              const val = el.getAttribute("data-bc-resolve") || "";
-              const m = /^bc-(\d+)-/.exec(val);
-              if (val === tok || !m || Number(m[1]) <= now) {
-                el.removeAttribute("data-bc-resolve");
-              }
-            }
-          },
-          args: [marker],
+          func: resolveMarkerInPage,
+          args: [null, marker, false],
         })
         .catch(() => {});
     }
