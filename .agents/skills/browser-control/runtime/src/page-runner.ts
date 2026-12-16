@@ -78,6 +78,8 @@ import {
   loadPacing,
   recordWall,
   runPaceCommand,
+  paymentAllowed,
+  requestPayment,
   updatePacing,
   type PaceLevel,
 } from "./pacing";
@@ -2013,8 +2015,8 @@ export function createPageHelperHandler(
         const mode: "human" | "fast" | "keys" =
           input["fast"] === true && !careful() ? "fast" : input["keys"] === true ? "keys" : natural ? "human" : "fast";
         if (input["focused"] === true) {
-          const g = await evalHelper({ kind: "bc", method: "guardFocused" }, targetId);
-          if (!g.ok) return g;
+          const g = await guardField((payOk) => evalHelper({ kind: "bc", method: "guardFocused", ...(payOk ? { args: [true] } : {}) }, targetId), targetId);
+          if (!g.res.ok) return g.res;
           const isPic = !quiet && (await picture.isPicture(targetId));
           const beforeHash = isPic ? await picture.canvasHash(targetId) : "";
           const before = quiet || isPic ? undefined : await evalHelper({ kind: "bc", method: "baseline" }, targetId);
@@ -2031,9 +2033,11 @@ export function createPageHelperHandler(
         const healPrefix = found.healedFrom ? `↻ ${found.healedFrom}->${name} ` : "";
         const fieldTarget = loc.kind === "frame" ? (loc.target ?? frameTarget(loc.frame, targetId)) : targetId;
 
+        let payOk = false;
         if (loc.kind !== "ax") {
-          const g = await evalHelper({ kind: "bc", method: "guard", args: [loc.ref] }, fieldTarget);
-          if (!g.ok) return g;
+          const g = await guardField((ok) => evalHelper({ kind: "bc", method: "guard", args: ok ? [loc.ref, true] : [loc.ref] }, fieldTarget), targetId);
+          if (!g.res.ok) return g.res;
+          payOk = g.payOk;
 
           // Native date/time/month/week/color/range inputs set .value cleanly without segmented key quirks.
           const typedCheck = await evalHelper({ kind: "bc", method: "setTypedValue", args: [loc.ref, text] }, fieldTarget);
@@ -2101,7 +2105,7 @@ export function createPageHelperHandler(
         let activeRef = loc.kind === "ax" ? "" : loc.ref;
         let retargetNote = "";
         if (loc.kind !== "ax") {
-          const st = await evalHelper({ kind: "bc", method: "focusForType", args: [loc.ref] }, fieldTarget);
+          const st = await evalHelper({ kind: "bc", method: "focusForType", args: payOk ? [loc.ref, true] : [loc.ref] }, fieldTarget);
           if (!st.ok) return st;
           const stVal = valueOf(st);
           if (stVal.startsWith("retargeted:")) {
@@ -3150,6 +3154,32 @@ export function createPageHelperHandler(
     const ctx: { host: string; level: PaceLevel; lastHost?: string } = { host, level };
     const res = await paceStore.run(ctx, () => runPageAction(action, paced, rawTargetId, resolved, targetId));
     return withPacing(res, ctx.lastHost || host, fastIgnored, file, targetId);
+  }
+
+  /**
+   * Run a typing guard. A payment field passes only while the user's Allow for the tab's current site runs;
+   * otherwise the request is filed for the Browser Control dropdown. No command can allow it.
+   */
+  async function guardField(
+    check: (payOk: boolean) => Promise<InvokeResult>,
+    targetId: string | undefined,
+  ): Promise<{ res: InvokeResult; payOk: boolean }> {
+    const res = await check(false);
+    const file = options.pacingFile;
+    if (res.ok || !file || !/REFUSED: .* is a payment field/.test(res.error.message)) return { res, payOk: false };
+    // Read the host from the tab itself: a remembered one could be the site before a redirect.
+    const read = await readProperty("host", targetId, { isolated: true, timeoutMs: 1_500 });
+    const host = read.ok ? valueOf(read).toLowerCase() : "";
+    if (host === "") return { res, payOk: false };
+    if (paymentAllowed(loadPacing(file), host, now())) return { res: await check(true), payOk: true };
+    updatePacing(file, (s) => requestPayment(s, host, now()), now());
+    return {
+      res: failure(
+        "EXECUTION_FAILED",
+        `NEEDS_APPROVAL: payment field on ${host}. Nothing was typed. Ask the user to click the Browser Control toolbar icon and Allow payment details on ${host} (lasts 10 minutes), then run this again.`,
+      ),
+      payOk: false,
+    };
   }
 
   /** Remember a captcha or rate-limit wall this result reports, then add the `# careful:` line on a careful host. */

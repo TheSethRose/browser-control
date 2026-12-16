@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = 15;
+  const VERSION = 16;
   if (globalThis.__bc && globalThis.__bc.v === VERSION) return;
 
   const INTERACTIVE = [
@@ -1044,20 +1044,28 @@
     throw new Error(`NOT_ACTIONABLE: ${String(ref).replace(/^@/, '')} ${reason}`);
   }
 
-  function guard(ref) {
-    const flags = flagsOf(resolve(ref));
+  // `payOk`: the user allowed payment fields on this site. The field turns secret, so its value is never read back.
+  function guard(ref, payOk) {
+    const el = resolve(ref);
+    const flags = flagsOf(el);
     if (flags.includes('trap')) throw new Error(`REFUSED: ${ref} looks like a bot-trap field; leave it empty`);
-    if (flags.includes('payment')) throw new Error(`REFUSED: ${ref} is a payment field; the user enters payment details`);
+    if (flags.includes('payment')) {
+      if (payOk !== true) throw new Error(`REFUSED: ${ref} is a payment field; the user must allow it first`);
+      secretEls.add(el);
+    }
     return 'ok';
   }
 
-  function guardFocused() {
+  function guardFocused(payOk) {
     let el = document.activeElement;
     while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
     if (!el || el === document.body) return 'ok';
     const flags = flagsOf(el);
     if (flags.includes('trap')) throw new Error('REFUSED: the focused field looks like a bot-trap field; leave it empty');
-    if (flags.includes('payment')) throw new Error('REFUSED: the focused field is a payment field; the user enters payment details');
+    if (flags.includes('payment')) {
+      if (payOk !== true) throw new Error('REFUSED: the focused field is a payment field; the user must allow it first');
+      secretEls.add(el);
+    }
     return 'ok';
   }
 
@@ -1139,7 +1147,7 @@
   }
 
   // Focus a field for typing; if clicking swapped it for a replacement input (e.g. search bar), follow focus safely.
-  function focusForType(ref) {
+  function focusForType(ref, payOk) {
     const id = String(ref || '').replace(/^@/, '');
     const el = refs.get(id)?.deref();
     if (!el || !el.isConnected) {
@@ -1147,9 +1155,10 @@
       const meta = refMeta.get(id);
       if (active && (isTextControl(active) || active.isContentEditable) && meta) {
         const flags = flagsOf(active);
-        if (flags.includes('trap') || flags.includes('payment')) {
+        if (flags.includes('trap') || (flags.includes('payment') && payOk !== true)) {
           throw new Error(`REFUSED: replacement field for ${id} is protected`);
         }
+        if (flags.includes('payment')) secretEls.add(active);
         const newName = nameOf(active);
         if (roleOf(active) === meta.role && (!meta.name || !newName || newName.toLowerCase().includes(meta.name.toLowerCase()) || meta.name.toLowerCase().includes(newName.toLowerCase()))) {
           if (typeof active.select === 'function') active.select();
@@ -1158,7 +1167,7 @@
       }
       throw new Error(`STALE_REF: ${id} was replaced on focus. Run snap again.`);
     }
-    guard(ref);
+    guard(ref, payOk);
     el.focus();
     if (typeof el.select === 'function') el.select();
     else if (el.isContentEditable) {

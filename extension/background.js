@@ -32,7 +32,7 @@ const VERSION_PROBE_TIMEOUT_MS = 800;
 const DEBUGGER_IDLE_MS = 30_000;
 const KEEPALIVE_MS = 20_000;
 const PAGE_HELPERS_FILE = "page-helpers.js";
-const PAGE_HELPERS_VERSION = 15;
+const PAGE_HELPERS_VERSION = 16;
 const OVERLAY_FILE = "content-overlay.js";
 const HANDOFF_NOTIF_PREFIX = "bc-handoff-";
 const HANDOFF_ICON_DATA_URL =
@@ -1345,7 +1345,7 @@ async function handleRequest(msg) {
   const { op, params = {} } = msg;
   const tabId = params.tabId !== undefined ? Number(params.tabId) : undefined;
   if (typeof tabId === "number") {
-    // The popup holds the user's approvals (fast pacing, wall clears); an agent must never drive it.
+    // The popup holds the user's approvals (fast pacing, wall clears, payment fields); an agent must never drive it.
     const own = await chrome.tabs.get(tabId).catch(() => null);
     if (String(own?.url || own?.pendingUrl || "").startsWith(chrome.runtime.getURL(""))) {
       throw new Error("REFUSED: Browser Control's own pages are for the user only.");
@@ -1624,8 +1624,9 @@ async function handleRequest(msg) {
 const pacingClient = createPacingClient({
   send: (obj) => sendJsonTo([...connections.values()].find((c) => c.state === "ready"), obj),
   onSummary: (summary) => {
-    if (summary.requests.length === approvalsPending) return;
-    approvalsPending = summary.requests.length;
+    const waiting = summary.requests.length + summary.paymentRequests.length;
+    if (waiting === approvalsPending) return;
+    approvalsPending = waiting;
     updateBadge();
   },
 });

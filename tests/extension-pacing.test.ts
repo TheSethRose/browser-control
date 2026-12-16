@@ -28,7 +28,7 @@ describe("extension pacing summary and view", () => {
     expect(s.requests.map((r: { host: string }) => r.host)).toEqual(["h4.test", "h3.test", "h2.test"]);
     expect(s.fast).toEqual(["a.test"]);
     expect(s.careful.map((c: { host: string }) => c.host)).toEqual(["c.test"]);
-    expect(normalizePacingSummary(null)).toEqual({ requests: [], fast: [], careful: [] });
+    expect(normalizePacingSummary(null)).toEqual({ requests: [], fast: [], careful: [], paymentRequests: [], payments: [] });
   });
 
   test("the view has one card per request and one row per non-default site", () => {
@@ -37,13 +37,25 @@ describe("extension pacing summary and view", () => {
       NOW,
       "en-US",
     );
-    expect(view.cards).toEqual([{ host: "a.test", text: "Agent asks: fast mode on a.test" }]);
+    expect(view.cards).toEqual([{ host: "a.test", text: "Agent asks: fast mode on a.test", allow: "approveFast", deny: "denyFast" }]);
     expect(view.rows.map((r: { host: string; button: string; action: string }) => [r.host, r.button, r.action])).toEqual([
       ["a.test", "Remove", "setNatural"],
       ["c.test", "Clear", "clearWall"],
     ]);
     expect(view.rows[1]!.status).toStartWith("Slowed until ");
     expect(pacingView(null)).toEqual({ cards: [], rows: [] });
+  });
+
+  test("payment requests are cards with their own decisions; a running approval is a row with Stop", () => {
+    const view = pacingView(
+      { paymentRequests: [{ host: "shop.test", at: iso(NOW) }], payments: [{ host: "b.test", until: iso(NOW + 60_000) }, { host: "old.test", until: iso(NOW - 1) }] },
+      NOW,
+      "en-US",
+    );
+    expect(view.cards).toEqual([
+      { host: "shop.test", text: "Agent asks: fill in payment details on shop.test (10 minutes)", allow: "approvePayment", deny: "denyPayment" },
+    ]);
+    expect(view.rows.map((r: { host: string; button: string; action: string }) => [r.host, r.button, r.action])).toEqual([["b.test", "Stop", "denyPayment"]]);
   });
 
   test("slowed-until text adds the date only when it is not today", () => {
@@ -70,7 +82,7 @@ describe("extension pacing client", () => {
     expect(sent).toEqual([{ type: "pacing", id: 1, action: "approveFast", host: "a.test" }]);
     expect(client.handle({ type: "pacing.summary", id: 99, ok: true })).toBe(true);
     expect(client.handle({ type: "pacing.summary", id: 1, ok: true, summary: { fast: ["a.test"] } })).toBe(true);
-    expect(await pending).toEqual({ requests: [], fast: ["a.test"], careful: [] });
+    expect(await pending).toEqual({ requests: [], fast: ["a.test"], careful: [], paymentRequests: [], payments: [] });
   });
 
   test("pushed summaries and replies both reach onSummary; a failed reply does not", async () => {
@@ -79,7 +91,7 @@ describe("extension pacing client", () => {
     expect(client.handle({ type: "pacing.summary", ok: true, summary: { requests: [{ host: "a.test", at: iso(NOW) }] } })).toBe(true);
     const pending = client.request("denyFast", "a.test");
     expect(client.handle({ type: "pacing.summary", id: 1, ok: true, summary: { requests: [] } })).toBe(true);
-    expect(await pending).toEqual({ requests: [], fast: [], careful: [] });
+    expect(await pending).toEqual({ requests: [], fast: [], careful: [], paymentRequests: [], payments: [] });
     expect(client.handle({ type: "pacing.summary", ok: false, error: "x" })).toBe(true);
     expect(seen.map((x) => x.requests.length)).toEqual([1, 0]);
   });

@@ -4,6 +4,9 @@
  *
  * The agent may only slow a site down (`careful`) or return a fast site to natural. Raising a site
  * to `fast` and clearing a wall are user decisions that arrive from the extension popup only.
+ *
+ * Payment fields use the same route: typing in one files a request, and only the user's Allow in the
+ * popup opens payment fields on that site, for 10 minutes.
  */
 import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -14,11 +17,14 @@ export type PaceLevel = "careful" | "fast" | "natural";
 export type SiteEntry = { level: "fast" | "careful"; setAt: string; until?: string };
 export type WallRecord = { kind: string; at: string };
 export type FastRequest = { at: string; reason?: string };
+/** `until` is set once the user allowed it; without it the entry is a pending request. */
+export type PaymentEntry = { at: string; until?: string };
 export type PacingState = {
   version: 1;
   sites: Record<string, SiteEntry>;
   walls: Record<string, WallRecord[]>;
   requests: Record<string, FastRequest>;
+  payments: Record<string, PaymentEntry>;
 };
 export type CarefulInfo = { until: number; kind: string };
 
@@ -27,11 +33,13 @@ export const WALL_WINDOW_MS = 24 * HOUR_MS;
 export const REPEAT_WALL_WINDOW_MS = 72 * HOUR_MS;
 export const WALL_HISTORY_MS = 7 * 24 * HOUR_MS;
 export const REQUEST_TTL_MS = 24 * HOUR_MS;
+export const PAYMENT_REQUEST_TTL_MS = HOUR_MS;
+export const PAYMENT_WINDOW_MS = 10 * 60 * 1000;
 export const WALL_DEDUP_MS = 10 * 60 * 1000;
 const MAX_CAREFUL_HOURS = 24 * 30;
 const MAX_REASON_CHARS = 200;
 
-export const emptyPacing = (): PacingState => ({ version: 1, sites: {}, walls: {}, requests: {} });
+export const emptyPacing = (): PacingState => ({ version: 1, sites: {}, walls: {}, requests: {}, payments: {} });
 
 const ms = (iso: string | undefined): number => {
   const t = iso === undefined ? NaN : Date.parse(iso);
@@ -59,8 +67,28 @@ export function parsePacing(raw: unknown): PacingState {
     if (!isObj(r) || !Number.isFinite(ms(r["at"] as string))) continue;
     out.requests[host] = { at: r["at"] as string, ...(typeof r["reason"] === "string" ? { reason: r["reason"] } : {}) };
   }
+  for (const [host, p] of Object.entries(isObj(raw["payments"]) ? raw["payments"] : {})) {
+    if (!isObj(p) || !Number.isFinite(ms(p["at"] as string))) continue;
+    // A malformed `until` drops the entry: it must never read as a pending request or an approval.
+    if (p["until"] !== undefined && !Number.isFinite(ms(p["until"] as string))) continue;
+    out.payments[host] = { at: p["at"] as string, ...(p["until"] !== undefined ? { until: p["until"] as string } : {}) };
+  }
   return out;
 }
+
+/** True while the user's Allow for payment fields on this host is still running. */
+export function paymentAllowed(state: PacingState, host: string, now: number): boolean {
+  const until = ms(state.payments[host]?.until);
+  return host !== "" && until > now && until <= now + PAYMENT_WINDOW_MS;
+}
+
+/** Record that the agent wants to fill payment fields on this host. Opens nothing. */
+export function requestPayment(state: PacingState, host: string, now: number): PacingState {
+  if (host === "" || paymentAllowed(state, host, now)) return state;
+  return { ...state, payments: { ...state.payments, [host]: { at: iso(now) } } };
+}
+
+const paymentPending = (p: PaymentEntry, now: number): boolean => p.until === undefined && now - ms(p.at) <= PAYMENT_REQUEST_TTL_MS;
 
 /** The newest wall's window: 24 h, or 72 h when the host hit 2 or more walls in the last 7 days. */
 function wallWindow(state: PacingState, host: string, now: number): CarefulInfo | undefined {
@@ -92,7 +120,7 @@ export function effectiveLevel(state: PacingState, host: string, now: number): P
   return state.sites[host]?.level === "fast" ? "fast" : "natural";
 }
 
-/** Drop walls older than 7 days, requests older than 24 h, and expired manual careful levels. */
+/** Drop walls older than 7 days, fast requests older than 24 h, stale payment entries, and expired manual careful levels. */
 export function prunePacing(state: PacingState, now: number): PacingState {
   const out = emptyPacing();
   for (const [host, e] of Object.entries(state.sites)) {
@@ -105,6 +133,9 @@ export function prunePacing(state: PacingState, now: number): PacingState {
   }
   for (const [host, r] of Object.entries(state.requests)) {
     if (now - ms(r.at) <= REQUEST_TTL_MS) out.requests[host] = r;
+  }
+  for (const [host, p] of Object.entries(state.payments)) {
+    if (paymentPending(p, now) || paymentAllowed(state, host, now)) out.payments[host] = p;
   }
   return out;
 }
@@ -290,6 +321,8 @@ export type PacingSummary = {
   requests: Array<{ host: string; at: string; reason?: string }>;
   fast: string[];
   careful: Array<{ host: string; until: string; kind: string }>;
+  paymentRequests: Array<{ host: string; at: string }>;
+  payments: Array<{ host: string; until: string }>;
 };
 
 const SUMMARY_LIMIT = 50;
@@ -308,7 +341,20 @@ export function pacingSummary(state: PacingState, now: number): PacingSummary {
     .filter(([, r]) => now - ms(r.at) <= REQUEST_TTL_MS)
     .sort(([, a], [, b]) => ms(b.at) - ms(a.at))
     .map(([host, r]) => ({ host, at: r.at, ...(r.reason ? { reason: r.reason } : {}) }));
-  return { requests: requests.slice(0, SUMMARY_LIMIT), fast: fast.slice(0, SUMMARY_LIMIT), careful: careful.slice(0, SUMMARY_LIMIT) };
+  const paymentRequests = Object.entries(state.payments)
+    .filter(([, p]) => paymentPending(p, now))
+    .sort(([, a], [, b]) => ms(b.at) - ms(a.at))
+    .map(([host, p]) => ({ host, at: p.at }));
+  const payments = Object.entries(state.payments)
+    .filter(([host]) => paymentAllowed(state, host, now))
+    .map(([host, p]) => ({ host, until: p.until! }));
+  return {
+    requests: requests.slice(0, SUMMARY_LIMIT),
+    fast: fast.slice(0, SUMMARY_LIMIT),
+    careful: careful.slice(0, SUMMARY_LIMIT),
+    paymentRequests: paymentRequests.slice(0, SUMMARY_LIMIT),
+    payments: payments.slice(0, SUMMARY_LIMIT),
+  };
 }
 
 /**
@@ -318,7 +364,15 @@ export function pacingSummary(state: PacingState, now: number): PacingSummary {
 export function applyUserDecision(state: PacingState, action: string, host: string, now: number): PacingState {
   const { [host]: _req, ...requests } = state.requests;
   const { [host]: site, ...sites } = state.sites;
+  const { [host]: payment, ...payments } = state.payments;
   switch (action) {
+    // Only a request still on file can be allowed, so a stale popup card opens nothing.
+    case "approvePayment":
+      return payment && paymentPending(payment, now)
+        ? { ...state, payments: { ...payments, [host]: { at: payment.at, until: iso(now + PAYMENT_WINDOW_MS) } } }
+        : state;
+    case "denyPayment":
+      return { ...state, payments };
     case "approveFast":
       return { ...state, requests, sites: { ...sites, [host]: { level: "fast", setAt: iso(now) } } };
     case "denyFast":
@@ -334,7 +388,7 @@ export function applyUserDecision(state: PacingState, action: string, host: stri
   }
 }
 
-const RELAY_ACTIONS = new Set(["summary", "approveFast", "denyFast", "setNatural", "clearWall"]);
+const RELAY_ACTIONS = new Set(["summary", "approveFast", "denyFast", "setNatural", "clearWall", "approvePayment", "denyPayment"]);
 
 /** One `pacing` message from the extension relay: apply the decision, then answer with the summary. */
 export function handleRelayPacing(

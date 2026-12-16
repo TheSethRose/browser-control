@@ -202,6 +202,11 @@ The dropdown shows a card per pending request (Allow / Deny), and Settings lists
 is not natural (remove a fast level, clear a wall). Those clicks travel as `pacing` messages over
 the paired, authenticated relay connection; an older daemon or extension ignores them.
 
+Payment fields use the same dropdown. The first `type` or `fill` into one types nothing, returns
+`NEEDS_APPROVAL`, and adds a card. Allow opens payment fields on that site (host[:port]) for
+10 minutes; Stop in Settings ends it early. Filled payment fields are treated as secret and are not
+read back. No command can allow it.
+
 One long-running process answers requests over a Unix socket. Every command starts the
 daemon if it isn't running. The daemon connects on the first call that needs a browser. It
 keeps one connection per browser and finds the new port after a browser restart. It refuses

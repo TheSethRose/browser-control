@@ -28,7 +28,7 @@ $BCD verdict                                # confirmed / rejected / unverified
 
 ## 2. Fill and submit a form
 
-1. `snap`. Leave `trap` fields empty; stop at `payment` and sensitive fields (`safety.md`).
+1. `snap`. Leave `trap` fields empty; stop at sensitive fields, and at `payment` fields until the user allows them (`safety.md`).
 2. `type` / `fill` / `select` / `upload`. On `delivered_unverified` (read-back differs), inspect before retyping.
 3. `key Tab` after the last field so on-blur validation enables the submit button.
 4. Get explicit approval before committing (`safety.md`, the save test).
