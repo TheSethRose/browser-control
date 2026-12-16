@@ -344,7 +344,8 @@ On extension tabs:
   **Share this tab** / **Stop sharing this tab** works on the current tab, and shared tabs
   show an `ON` badge.
 - The gear opens Settings: profile name, group agent tabs, group name, colour and auto-collapse, idle
-  cleanup, and muting. **Connection details** holds manual pairing (port and relay token),
+  cleanup, muting, and whether a finished handoff returns you to your previous tab (on by default).
+  **Connection details** holds manual pairing (port and relay token),
   **Reconnect**, and **Detach debugger**. Right-click the icon, then **Options**, opens the
   same panel in a tab. On first install, before pairing, it opens on the Connection view.
 

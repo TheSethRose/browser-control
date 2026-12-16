@@ -1342,6 +1342,7 @@ describe("background handoff lifecycle", () => {
     });
     let actionIcon = "";
     let injectError: Error | null = new Error("Cannot access a chrome:// URL");
+    let onMessage: (...args: unknown[]) => unknown = () => {};
     const noopListener = { addListener: () => {}, removeListener: () => {} };
 
     const fullChrome = {
@@ -1372,7 +1373,7 @@ describe("background handoff lifecycle", () => {
         ...fake.chrome.runtime,
         getURL: (p: string) => `chrome-extension://test/${p}`,
         getManifest: () => ({ version: "2.0.0" }),
-        onMessage: noopListener,
+        onMessage: { addListener: (l: typeof onMessage) => (onMessage = l) },
         onStartup: noopListener,
         onInstalled: noopListener,
       },
@@ -1425,6 +1426,21 @@ describe("background handoff lifecycle", () => {
       // Matching handoffId completes and clears the handoff.
       expect(await bg.completeHandoff(7, "hid-1")).toEqual({ ok: true, completed: true, handoffId: "hid-1" });
       expect(bg.handoffTabs.has(7)).toBe(false);
+
+      // "Return to previous tab" decides where Continue and a timeout leave the user; it is on by default.
+      for (const [returnToTab, activeAfter] of [[undefined, 8], [false, 7], [true, 8]] as const) {
+        if (returnToTab !== undefined) {
+          await new Promise((res) => onMessage({ type: "setSettings", settings: { returnToTab } }, {}, res));
+        }
+        for (const end of [bg.completeHandoff, bg.handoffClear]) {
+          fake.tabMap.set(8, { id: 8, windowId: 1, url: "https://user.test", active: true, groupId: -1 });
+          fake.tabMap.get(7)!.active = false;
+          await bg.handoffStart(7, "Sign in", "hid-3");
+          expect(fake.tabMap.get(7)?.active).toBe(true);
+          await end(7, "hid-3");
+          expect([...fake.tabMap.values()].filter((t) => t.active).map((t) => t.id)).toEqual([activeAfter]);
+        }
+      }
     } finally {
       if (prevChrome === undefined) {
         delete (globalThis as Record<string, unknown>)["chrome"];
@@ -1578,7 +1594,7 @@ describe("status notice", () => {
 describe("settings normalisation", () => {
   test("old stored settings load with group defaults", () => {
     const s = normalizeSettings({ tabGroupMode: "none", autoCollapse: false, idleCleanupMinutes: 0, muteAgentTabs: true });
-    expect(s).toEqual({ profileName: "", tabGroupMode: "none", groupName: "Agents", groupColor: "blue", autoCollapse: false, idleCleanupMinutes: 0, muteAgentTabs: true });
+    expect(s).toEqual({ profileName: "", tabGroupMode: "none", groupName: "Agents", groupColor: "blue", autoCollapse: false, idleCleanupMinutes: 0, muteAgentTabs: true, returnToTab: true });
     expect(normalizeSettings({})).toEqual(DEFAULT_SETTINGS);
   });
 

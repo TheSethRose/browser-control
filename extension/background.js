@@ -545,7 +545,7 @@ export async function handoffClear(tabId, expectedHandoffId) {
   await chrome.tabs.sendMessage(tabId, { type: "bc:handoff-clear", handoffId: current.handoffId }).catch(() => {});
   updateBadge();
   const previous =
-    current.previousTabId !== undefined
+    settings.returnToTab && current.previousTabId !== undefined
       ? { tabId: current.previousTabId, windowId: current.previousWindowId }
       : null;
   await windowGroups.restoreAfterHandoff(tabId, previous).catch(() => {});

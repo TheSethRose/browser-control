@@ -596,6 +596,26 @@ async function main(): Promise<number> {
         record("handoff-done", /handoff: done/.test(done), done);
         await checkEval("handoff-done-cleared", "String(!!document.querySelector('[data-bc-handoff-host]'))", /false/);
         await checkEval("handoff-tab-usable", "document.title", /E2E Fixture/);
+
+        // The "Return to previous tab" setting decides which tab is active after Continue.
+        const worker = (expr: string) =>
+          onPage(devtools, "chrome-extension://gdoaemlogkgnnojmjcgjfaphohadilcf/background.js", (w) => w.evaluate(expr));
+        const activeUrl = "chrome.tabs.query({ active: true, lastFocusedWindow: true }).then((tabs) => tabs[0]?.url)";
+        await worker(`chrome.tabs.create({ url: "about:blank#user-tab" }).then((t) => { globalThis.__userTab = t.id; })`);
+        for (const back of [true, false]) {
+          await worker(`chrome.storage.local.set({ returnToTab: ${back} }).then(() => chrome.tabs.update(__userTab, { active: true })).then(() => 1)`);
+          const turn = bc(["handoff", `E2E return ${back}`, "--timeout", "15"], 60_000);
+          await interactWithHandoff(devtools, base);
+          const ended = await turn;
+          await sleep(500);
+          const url = String(await worker(activeUrl));
+          record(
+            `handoff-return-${back ? "on" : "off"}`,
+            /handoff: done/.test(ended) && (back ? url.endsWith("#user-tab") : url.startsWith(base)),
+            `${url} ${ended}`,
+          );
+        }
+        await worker(`chrome.storage.local.remove("returnToTab").then(() => chrome.tabs.remove(__userTab)).then(() => 1)`);
       },
       "handoff-modal": async () => {
         // A modal dialog makes the rest of the page inert. Continue must work when the dialog was open

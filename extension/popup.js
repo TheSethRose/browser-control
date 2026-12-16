@@ -110,6 +110,7 @@ function renderSettings(cfg = {}) {
   }
   setIdleSelectValue(cfg.idleCleanupMinutes ?? 30);
   $("muteAgentTabs").checked = cfg.muteAgentTabs === true;
+  $("returnToTab").checked = cfg.returnToTab !== false;
 }
 
 function node(tag, className, text) {
@@ -219,6 +220,7 @@ $("groupName").addEventListener("change", (ev) => saveSettings({ groupName: ev.t
 $("autoCollapse").addEventListener("change", (ev) => saveSettings({ autoCollapse: ev.target.checked }));
 idleCleanup.addEventListener("change", () => saveSettings({ idleCleanupMinutes: Number(idleCleanup.value) }));
 $("muteAgentTabs").addEventListener("change", (ev) => saveSettings({ muteAgentTabs: ev.target.checked }));
+$("returnToTab").addEventListener("change", (ev) => saveSettings({ returnToTab: ev.target.checked }));
 
 $("eyeBtn").addEventListener("click", (ev) => {
   const reveal = tokenInput.type === "password";

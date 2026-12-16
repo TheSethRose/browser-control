@@ -10,6 +10,7 @@ export const DEFAULT_SETTINGS = {
   autoCollapse: true,
   idleCleanupMinutes: 30, // 0 = Never
   muteAgentTabs: false,
+  returnToTab: true, // after a handoff, go back to the tab the user was on
 };
 
 export const SETTINGS_KEYS = Object.keys(DEFAULT_SETTINGS);
@@ -45,5 +46,6 @@ export function normalizeSettings(raw = {}) {
         ? Number(rawIdle)
         : DEFAULT_SETTINGS.idleCleanupMinutes;
   const muteAgentTabs = raw.muteAgentTabs === true;
-  return { profileName, tabGroupMode, groupName, groupColor, autoCollapse, idleCleanupMinutes, muteAgentTabs };
+  const returnToTab = raw.returnToTab !== false;
+  return { profileName, tabGroupMode, groupName, groupColor, autoCollapse, idleCleanupMinutes, muteAgentTabs, returnToTab };
 }
