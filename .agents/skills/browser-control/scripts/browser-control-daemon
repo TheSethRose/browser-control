@@ -31,7 +31,7 @@
 #   extension setup [extensionDir]    pair this machine and turn the extension backend on;
 #                                     extensionDir defaults to the repo's extension/ folder
 #   extension status                  relay port, connected browsers, paired yes/no
-#   extension browsers                connected browsers: slug, brand, version
+#   extension browsers                connected browsers: slug, brand, version, profile name
 #   extension diagnostics             relay and extension state for bug reports (no secrets)
 #   extension enable | disable        use the extension for this daemon dir, or CDP only
 #   extension pair | revoke           not available yet (Web Store build)

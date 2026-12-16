@@ -285,6 +285,23 @@ describe("daemon /extension routes", () => {
     expect(await none.text()).toBe("(no browsers connected)\n");
   });
 
+  test("browsers appends the profile name in quotes, escaped, only when one is set", async () => {
+    const rows = [
+      { ...chrome, profileName: "Work" },
+      { ...chrome, slug: "chrome-9f8e7d" },
+      { ...chrome, slug: "chrome-000000", profileName: 'a"\n\x1b[31m\x9b' },
+    ];
+    const res = await handleExtensionRoute("browsers", mockBackend(rows, {}), ["extension"], tokenFile);
+    expect(await res.text()).toBe(
+      'chrome-1a2b3c chrome Google Chrome v2.0.0 "Work"\n' +
+        "chrome-9f8e7d chrome Google Chrome v2.0.0\n" +
+        'chrome-000000 chrome Google Chrome v2.0.0 "a\\"\\n\\u001b[31m\\u009b"\n',
+    );
+    const diag = await (await handleExtensionRoute("diagnostics", mockBackend(rows, {}), ["extension"], tokenFile)).json();
+    expect(diag.data.browsers[0].profileName).toBe("Work");
+    expect("profileName" in diag.data.browsers[1]).toBe(false);
+  });
+
   test("browsers when disabled says how to enable", async () => {
     const res = await handleExtensionRoute("browsers", mockBackend([chrome], {}), ["cdp"], tokenFile);
     expect(res.status).toBe(400);

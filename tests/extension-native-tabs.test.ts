@@ -10,6 +10,7 @@ import { AGENT_GROUPS_STORAGE_KEY, agentGroupTitleRe, createWindowGroups, findTa
 import { DEFAULT_SETTINGS, normalizeSettings, stripGroupCount } from "../extension/lib/settings.js";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
 import { closeFault, firstAgentTab, statusNotice } from "../extension/lib/status-notice.js";
+import { cleanProfileName, createExtensionBackend, EXTENSION_ORIGIN } from "../src/backends/extension";
 import { createPageHelperHandler } from "../src/page-runner";
 
 type FakeTab = {
@@ -1434,6 +1435,103 @@ describe("background handoff lifecycle", () => {
   });
 });
 
+describe("background profile name", () => {
+  test("the real worker sends its stored name, renames live, and other settings keep the name", async () => {
+    const token = "cd".repeat(32);
+    const backend = createExtensionBackend({ portStart: 49960, portEnd: 49963, token, waitConnectMs: 1_000 });
+    await backend.start!();
+    const port = backend.getPort()!;
+
+    const fake = makeFakeChrome({ windows: [{ id: 1, type: "normal", state: "normal", focused: true }], tabs: [] });
+    await fake.chrome.storage.local.set({ port, token, profileName: "Work", muteAgentTabs: true });
+    type Listener = (...args: unknown[]) => unknown;
+    const onMessage: Listener[] = [];
+    const onChanged: Listener[] = [];
+    const noop = { addListener: () => {}, removeListener: () => {} };
+    const local = fake.chrome.storage.local;
+    const g = globalThis as Record<string, unknown>;
+    const saved = { chrome: g["chrome"], fetch: g["fetch"], WebSocket: g["WebSocket"] };
+    const RealWebSocket = globalThis.WebSocket;
+    const realFetch = globalThis.fetch;
+    g["chrome"] = {
+      ...fake.chrome,
+      action: { setIcon: async () => {}, setTitle: async () => {} },
+      alarms: { create: () => {}, onAlarm: noop },
+      notifications: undefined,
+      runtime: {
+        ...fake.chrome.runtime,
+        getURL: (p: string) => `chrome-extension://test/${p}`,
+        getManifest: () => ({ version: "2.0.0" }),
+        getPlatformInfo: async () => ({}),
+        onMessage: { addListener: (l: Listener) => onMessage.push(l) },
+        onStartup: noop,
+        onInstalled: noop,
+      },
+      debugger: { ...fake.chrome.debugger, onEvent: noop, onDetach: noop },
+      tabs: { ...fake.chrome.tabs, onRemoved: noop, onUpdated: noop, onActivated: noop, onReplaced: noop },
+      webNavigation: undefined,
+      storage: {
+        ...fake.chrome.storage,
+        local: {
+          ...local,
+          async set(obj: Record<string, unknown>) {
+            await local.set(obj);
+            const changes = Object.fromEntries(Object.entries(obj).map(([k, newValue]) => [k, { newValue }]));
+            for (const l of onChanged) l(changes, "local");
+          },
+        },
+        onChanged: { addListener: (l: Listener) => onChanged.push(l) },
+      },
+    };
+    // Only this test's relay is reachable, never a live daemon on the default ports.
+    g["fetch"] = async (url: string, init?: RequestInit) => {
+      if (String(url).startsWith(`http://127.0.0.1:${port}/`)) return realFetch(url, init);
+      throw new Error("blocked by test");
+    };
+    g["WebSocket"] = class extends RealWebSocket {
+      constructor(url: string) {
+        super(url, { headers: { Origin: EXTENSION_ORIGIN } } as unknown as string[]);
+      }
+    };
+    const name = () => backend.getConnectedBrowsers()[0]?.profileName;
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 150 && !check(); i++) await Bun.sleep(20);
+    };
+    const save = (settings: Record<string, unknown>) =>
+      new Promise((res) => onMessage[0]!({ type: "setSettings", settings }, {}, res));
+    try {
+      const url = "../extension/background.js?profile-name";
+      await import(url);
+      // Sent before the worker has read storage: the stored settings must survive.
+      await save({ groupColor: "red" });
+      expect(await local.get(["profileName", "muteAgentTabs", "groupColor"])).toEqual({
+        profileName: "Work",
+        muteAgentTabs: true,
+        groupColor: "red",
+      });
+      await backend.waitForConnection(3_000);
+      expect(name()).toBe("Work");
+
+      await save({ profileName: "  Home\n" });
+      await until(() => name() === "Home");
+      expect(name()).toBe("Home");
+      await save({ muteAgentTabs: false });
+      expect((await local.get(["profileName"]))["profileName"]).toBe("Home");
+      await save({ profileName: "" });
+      await until(() => name() === undefined);
+      expect(backend.getConnectedBrowsers()).toHaveLength(1);
+      expect(name()).toBeUndefined();
+    } finally {
+      await backend.dispose?.();
+      await Bun.sleep(50);
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete g[k];
+        else g[k] = v;
+      }
+    }
+  });
+});
+
 describe("status notice", () => {
   test("idle is a calm Ready; faults get short notices without ports or versions", () => {
     expect(statusNotice({ connected: false, hasToken: true, fault: "" })).toEqual({
@@ -1480,8 +1578,18 @@ describe("status notice", () => {
 describe("settings normalisation", () => {
   test("old stored settings load with group defaults", () => {
     const s = normalizeSettings({ tabGroupMode: "none", autoCollapse: false, idleCleanupMinutes: 0, muteAgentTabs: true });
-    expect(s).toEqual({ tabGroupMode: "none", groupName: "Agents", groupColor: "blue", autoCollapse: false, idleCleanupMinutes: 0, muteAgentTabs: true });
+    expect(s).toEqual({ profileName: "", tabGroupMode: "none", groupName: "Agents", groupColor: "blue", autoCollapse: false, idleCleanupMinutes: 0, muteAgentTabs: true });
     expect(normalizeSettings({})).toEqual(DEFAULT_SETTINGS);
+  });
+
+  test("profile name is trimmed, capped and stripped of control characters; empty stays empty", () => {
+    const name = (profileName: unknown) => normalizeSettings({ profileName }).profileName;
+    expect(name("  Work  ")).toBe("Work");
+    expect(name("Wo\nrk\x1b\x9b\u202e")).toBe("Work");
+    expect(name("x".repeat(60))).toBe("x".repeat(40));
+    expect(name("😀".repeat(60))).toBe("😀".repeat(40));
+    for (const empty of ["", "   ", undefined, null, 42, {}]) expect(name(empty)).toBe("");
+    for (const raw of [" Work ", "a\u2028b\x07", "😀".repeat(60), "\uD800x", 42]) expect(cleanProfileName(raw)).toBe(name(raw));
   });
 
   test("group name and colour are validated", () => {
