@@ -895,6 +895,7 @@ type BrowserLink = {
   slug: string;
   browser: string;
   extensionVersion: string;
+  profileName: string;
   // Hello listed "agent_close": close_tab only closes tabs the extension opened.
   agentClose: boolean;
   ws: ServerWebSocket<WsState>;
@@ -917,11 +918,22 @@ type EventWaiter = {
   timer: ReturnType<typeof setTimeout>;
 };
 
+const PROFILE_NAME_MAX = 40;
+
+/** Same rules as `normalizeProfileName` in extension/lib/settings.js; anything but a string is no name. */
+export function cleanProfileName(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const clean = raw.replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/gu, "").trim();
+  return [...clean].slice(0, PROFILE_NAME_MAX).join("").trim();
+}
+
 export type ConnectedBrowserInfo = {
   slug: string;
   profileId: string;
   browser: string;
   extensionVersion: string;
+  /** The name the user typed in the extension's Settings; absent when none is set. */
+  profileName?: string;
 };
 
 export type ExtensionBackendOptions = {
@@ -1334,7 +1346,7 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
     }
   }
 
-  function attachAuthenticatedLink(ws: ServerWebSocket<WsState>): void {
+  function attachAuthenticatedLink(ws: ServerWebSocket<WsState>, profileName: string): void {
     const data = ws.data;
     const profileId = data.profileId!;
     const browser = data.browser!;
@@ -1389,6 +1401,7 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
       slug,
       browser,
       extensionVersion: data.extensionVersion ?? "",
+      profileName,
       agentClose: data.agentClose === true,
       ws,
       outbound: new OutboundFrameQueue(ws, options.backpressureLimit),
@@ -1440,6 +1453,10 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
     }
     if (type === "event") {
       dispatchEvent(link, msg as { tabId?: unknown; sessionId?: unknown; method?: unknown; params?: unknown });
+      return;
+    }
+    if (type === "profile") {
+      link.profileName = cleanProfileName(msg["name"]);
       return;
     }
     // The user's pacing clicks. Only a paired, authenticated link reaches this line, which is the one
@@ -1576,7 +1593,7 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
         return;
       }
 
-      attachAuthenticatedLink(ws);
+      attachAuthenticatedLink(ws, cleanProfileName(msg["profileName"]));
       return;
     }
 
@@ -1931,6 +1948,7 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
       profileId: l.profileId,
       browser: l.browser,
       extensionVersion: l.extensionVersion,
+      ...(l.profileName ? { profileName: l.profileName } : {}),
     }));
   }
 
@@ -2402,6 +2420,7 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
               browser: primary.browser,
               profileId: primary.profileId,
               extensionVersion: primary.extensionVersion,
+              ...(primary.profileName ? { profileName: primary.profileName } : {}),
             }
           : {}),
         ...(startError ? { reason: startError } : {}),
@@ -2554,7 +2573,7 @@ export async function extensionStatusReport(
   };
 }
 
-export type ExtensionBrowserRow = { slug: string; brand: string; browser: string; extensionVersion: string };
+export type ExtensionBrowserRow = { slug: string; brand: string; browser: string; extensionVersion: string; profileName?: string };
 
 /** Connected browsers; waits up to `waitMs` for a first connection when none is up yet. */
 export async function extensionBrowsersReport(
@@ -2570,6 +2589,7 @@ export async function extensionBrowsersReport(
     brand: browserSlugPrefix(b.browser),
     browser: b.browser,
     extensionVersion: b.extensionVersion,
+    ...(b.profileName ? { profileName: b.profileName } : {}),
   }));
 }
 

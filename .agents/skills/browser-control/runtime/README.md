@@ -335,7 +335,7 @@ On extension tabs:
 - A `nav` with no tab reuses this agent session's last agent tab while it is still open and
   free. Otherwise it opens a new one. `nav --new-tab` always opens a new tab.
 - `nav --browser <slug>` picks a browser when more than one is connected.
-  `extension browsers` lists the slugs.
+  `extension browsers` lists the slugs, each with its profile name if you set one in Settings.
 - Clicking the toolbar icon opens the Browser Control popup. Its main view shows the status
   (`Connected`, `Ready` while no daemon is running, or a fault: `Not paired`,
   `Pairing rejected`, or `Reload needed` with a **Reload extension** button), a "Your turn"
@@ -343,7 +343,7 @@ On extension tabs:
   tab group with **View tabs**, and **Close agent tabs**. In `Shared tabs only`,
   **Share this tab** / **Stop sharing this tab** works on the current tab, and shared tabs
   show an `ON` badge.
-- The gear opens Settings: group agent tabs, group name, colour and auto-collapse, idle
+- The gear opens Settings: profile name, group agent tabs, group name, colour and auto-collapse, idle
   cleanup, and muting. **Connection details** holds manual pairing (port and relay token),
   **Reconnect**, and **Detach debugger**. Right-click the icon, then **Options**, opens the
   same panel in a tab. On first install, before pairing, it opens on the Connection view.

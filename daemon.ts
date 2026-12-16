@@ -474,7 +474,10 @@ export async function handleExtensionRoute(
         return reply({ ok: true, data: await extensionDiagnosticsReport(backend, order, { tokenFile }) } as InvokeResult);
       case "browsers": {
         const rows = await extensionBrowsersReport(backend, order);
-        const lines = rows.map((b) => `${b.slug} ${b.brand} ${escapeControls(b.browser)} v${escapeControls(b.extensionVersion)}`);
+        const lines = rows.map((b) => {
+          const name = b.profileName ? ` ${escapeControls(JSON.stringify(b.profileName))}` : "";
+          return `${b.slug} ${b.brand} ${escapeControls(b.browser)} v${escapeControls(b.extensionVersion)}${name}`;
+        });
         return new Response(`${lines.length > 0 ? lines.join("\n") : "(no browsers connected)"}\n`);
       }
       default:
