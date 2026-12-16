@@ -13,6 +13,8 @@ import { type Section, SHARD_ENV, selectSections } from "./shards";
 
 const REPO = resolve(import.meta.dir, "../..");
 const FIXTURES = join(import.meta.dir, "fixtures");
+// A second test extension whose menu behaves like Bitwarden's. Its content script runs only on /login.
+const PASSWORD_MANAGER = join(FIXTURES, "password-manager");
 const WRAPPER = join(REPO, ".agents/skills/browser-control/scripts/browser-control-daemon");
 const CFT_BINARY = "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
 
@@ -197,6 +199,34 @@ async function interactWithHandoff(
   return { clicked: "Continue button never appeared" };
 }
 
+/** Run `fn` against the first tab whose URL starts with `urlPrefix`, over the test's own DevTools socket. */
+async function onPage<T>(
+  cdp: Cdp,
+  urlPrefix: string,
+  fn: (page: { evaluate: (expr: string) => Promise<any>; click: (x: number, y: number) => Promise<void> }) => Promise<T>,
+): Promise<T> {
+  const { targetInfos } = await cdp.send("Target.getTargets");
+  const target = (targetInfos as any[]).find((t) => t.type !== "iframe" && String(t.url).startsWith(urlPrefix));
+  if (!target) throw new Error(`no target at ${urlPrefix}`);
+  const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: target.targetId, flatten: true });
+  try {
+    return await fn({
+      evaluate: async (expression) => {
+        const res = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId);
+        if (res.exceptionDetails) throw new Error(JSON.stringify(res.exceptionDetails).slice(0, 300));
+        return res.result.value;
+      },
+      click: async (x, y) => {
+        for (const type of ["mousePressed", "mouseReleased"]) {
+          await cdp.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }, sessionId);
+        }
+      },
+    });
+  } finally {
+    await cdp.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+  }
+}
+
 // ---- main ----
 async function main(): Promise<number> {
   const shard = process.env[SHARD_ENV];
@@ -358,6 +388,7 @@ async function main(): Promise<number> {
         if (path === "/challenge") return new Response(read("challenge.html"), { ...html, status: 403 });
         if (path === "/challenge-wall") return new Response(read("challenge-wall.html"), html);
         if (path === "/popup") return new Response(read("popup.html"), html);
+        if (path === "/login") return new Response(read("login.html"), html);
         if (path === "/payment") return new Response(read("payment.html"), html);
         if (path === "/pacing") return new Response(read("pacing.html"), html);
         if (path === "/pacing-short") return new Response(read("pacing-short.html"), html);
@@ -388,8 +419,8 @@ async function main(): Promise<number> {
         "--use-mock-keychain",
         "--password-store=basic",
         `--user-data-dir=${profile}`,
-        `--load-extension=${ext}`,
-        `--disable-extensions-except=${ext}`,
+        `--load-extension=${ext},${PASSWORD_MANAGER}`,
+        `--disable-extensions-except=${ext},${PASSWORD_MANAGER}`,
         "--remote-debugging-port=0",
         "--window-size=1200,900",
         "--no-first-run",
@@ -589,6 +620,68 @@ async function main(): Promise<number> {
           record(`handoff-modal-${name}`, /handoff: done/.test(done), done);
           await modal("close");
         }
+      },
+      "handoff-password-manager": async () => {
+        // The password manager's menu opens while the card is up. It must stay put and take a trusted click
+        // that fills the form, away from the card, on top of it, and inside a modal dialog on top of it.
+        for (const [name, query] of [
+          ["apart", "?at=apart"],
+          ["over-card", "?at=over-card"],
+          ["modal-over-card", "?at=over-card&modal=1"],
+        ] as const) {
+          const url = `${base}/login${query}`;
+          await bc(["nav", url]);
+          const pending = bc(["handoff", `E2E password manager ${name}`, "--timeout", "30"], 60_000);
+          await onPage(devtools, url, async ({ evaluate, click }) => {
+            const state = () => evaluate("__menuState()");
+            for (let i = 0; i < 40 && !(await state()).card; i++) await sleep(250);
+            await sleep(700);
+            const at = await evaluate(
+              `(() => { const r = document.getElementById("username").getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`,
+            );
+            await click(at.x, at.y);
+            await sleep(700);
+            const before = await state();
+            record(
+              `handoff-pm-${name}-opens`,
+              before.card && before.open && before.overCard === (name !== "apart") && before.focus === "username",
+              JSON.stringify(before),
+            );
+            let covered = 0;
+            for (const end = Date.now() + 3_000; Date.now() < end; await sleep(50)) if (!(await state()).onTop) covered++;
+            const after = await state();
+            record(
+              `handoff-pm-${name}-stays-put`,
+              covered === 0 && !after.gaveUp && after.focus === "username" &&
+                JSON.stringify(after.restacks) === JSON.stringify(before.restacks),
+              `covered in ${covered} samples; before ${JSON.stringify(before)} after ${JSON.stringify(after)}`,
+            );
+            if (name === "over-card") {
+              // An eviction already on its way when the handoff started must not delete password manager elements.
+              await evaluate(`document.body.append(document.createElement("bitwarden-probe"))`);
+              const evicted = await onPage(devtools, "chrome-extension://", (worker) =>
+                worker.evaluate(
+                  `chrome.tabs.query({}).then((all) => chrome.tabs.sendMessage(all.find((t) => t.url === ${JSON.stringify(url)}).id, { type: "bc:evict-foreign-frames" }))`,
+                ),
+              );
+              const kept = await evaluate(`!!document.querySelector("bitwarden-probe")`);
+              record("handoff-pm-not-evicted", evicted?.removed === 0 && kept, JSON.stringify({ evicted, kept }));
+            }
+            await click(after.x, after.y);
+            await sleep(500);
+            const filled = await evaluate("({ ...__filled, menuOpen: __menuState().open, focus: __menuState().focus })");
+            record(
+              `handoff-pm-${name}-fills`,
+              filled.username === "e2e-user" && filled.password === "e2e-made-up-pass" &&
+                filled.usernameChanged && filled.passwordChanged && !filled.menuOpen && filled.focus === "password",
+              JSON.stringify(filled),
+            );
+          });
+          await interactWithHandoff(devtools, url);
+          const done = await pending;
+          record(`handoff-pm-${name}-done`, /handoff: done/.test(done), done);
+        }
+        await check("handoff-pm-tab-usable", ["nav", `${base}/`], /E2E Fixture/);
       },
       "restricted-page": async () => {
         // Restricted chrome:// page refuses with EXTENSION_ONLY and never connects to CDP.

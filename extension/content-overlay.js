@@ -24,6 +24,8 @@
   let activeHandoff = null; // { host, observer, promoteScheduled, handoffId, message, origin }
 
   function evictForeignExtensionFrames() {
+    // An eviction sent just before the handoff can arrive after the card is up.
+    if (activeHandoff) return { ok: true, removed: 0 };
     const ownOrigin =
       typeof chrome !== "undefined" && chrome.runtime?.getURL
         ? chrome.runtime.getURL("")
@@ -128,12 +130,24 @@
     return found;
   }
 
+  // A password manager's menu is an extension iframe, usually in a closed shadow root.
+  function isPasswordManagerMenu(el) {
+    if (!(el instanceof HTMLElement)) return false;
+    const frame = "iframe[src^='chrome-extension://']";
+    return el.matches(frame) || !!chrome.dom.openOrClosedShadowRoot(el)?.querySelector(frame);
+  }
+
   // Inert elements are skipped by hit testing, so this is false whenever the card can't be clicked.
+  // A password manager's menu may cover the card: the user needs it, and it closes after use. Bitwarden
+  // turns its menu off when another popover keeps going back on top of it.
   function isCardClickable(host, card) {
     if (!host.isConnected) return false;
-    const r = card.getBoundingClientRect();
-    if (!r.width || !r.height) return false;
-    return host.getRootNode().elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === host;
+    return [card, card.querySelector(".btn")].every((el) => {
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return false;
+      const hit = host.getRootNode().elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return hit === host || isPasswordManagerMenu(hit);
+    });
   }
 
   // Put the card where it takes clicks: the page root, or the modal that blocks the rest of the page.
@@ -350,7 +364,7 @@
       state.promoteScheduled = true;
       queueMicrotask(() => {
         state.promoteScheduled = false;
-        if (!activeHandoff || activeHandoff !== state) return;
+        if (!activeHandoff || activeHandoff !== state || isCardClickable(host, card)) return;
         placeCard(host, card);
       });
     };
@@ -389,9 +403,7 @@
     });
     state.observer = observer;
     // The observer can't see dialogs opening or closing inside shadow roots.
-    state.timer = setInterval(() => {
-      if (!isCardClickable(host, card)) schedulePromote();
-    }, 500);
+    state.timer = setInterval(schedulePromote, 500);
     activeHandoff = state;
   }
 

@@ -9,7 +9,8 @@ a file input (on the page, and in cross-origin iframes both in the light DOM and
 root), a `target="_blank"` popup, `alert` and `confirm` (accept and dismiss), a hash link, a
 simulated Cloudflare/Turnstile challenge (`CHALLENGE:` output), `handoff` (timeout clears the card;
 a person can still focus and type into a page input while the card is showing, then a trusted click
-on Continue returns `handoff: done`; Continue also works while a modal dialog is open), restricted `chrome://` pages (refuses with `EXTENSION_ONLY`
+on Continue returns `handoff: done`; Continue also works while a modal dialog is open; a password
+manager menu stays usable beside and on top of the card), restricted `chrome://` pages (refuses with `EXTENSION_ONLY`
 without touching CDP, and closes any newly created tab so the tab count stays unchanged), `close`
 (closes an agent-opened tab), `extension disable`/`enable`, and stale extension handshake reporting.
 
@@ -18,6 +19,10 @@ without touching CDP, and closes any newly created tab so the tab count stays un
   `SKIP` and exits 0.
 - Every launch uses `--use-mock-keychain --password-store=basic` and a throwaway profile. Fixture
   servers use free ports; the daemon, config and profile live in one temp dir that is removed after.
+- Loads a second test extension, `fixtures/password-manager/`, whose menu behaves like Bitwarden's
+  inline menu: a manual popover with a random tag name and the extension's own iframe in a closed
+  shadow root. It runs only on `/login` and fills made-up credentials. It is not Bitwarden, so a
+  change to the handoff card still needs a check with the real extension.
 - Uses the committed skill runtime. Run `bun run build:skill` first if `src/` changed.
 - Not part of `bun test`: `run.ts` is not a `*.test.ts` file.
 - Prints `PASS`/`FAIL` per check and a `SUMMARY` line; exits nonzero on any failure.

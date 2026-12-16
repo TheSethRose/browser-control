@@ -317,6 +317,8 @@ async function evictForeignFramesOnTab(tabId) {
   if (handoffTabs.has(tabId)) return { ok: true, removed: 0 };
   try {
     await ensureOverlayInjected(tabId);
+    // A handoff may have started during the injection.
+    if (handoffTabs.has(tabId)) return { ok: true, removed: 0 };
     const res = await chrome.tabs.sendMessage(tabId, { type: "bc:evict-foreign-frames" });
     return res || { ok: true, removed: 0 };
   } catch {
