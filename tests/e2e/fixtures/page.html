@@ -9,6 +9,14 @@
   root.innerHTML = '<button id="sbtn" type="button">Shadow button</button> <input id="sin" aria-label="Shadow input">';
   root.getElementById("sbtn").addEventListener("click", (e) => { e.target.textContent = "shadow clicked"; });
 </script>
+<div id="modal-host"></div>
+<script>
+  // Like Home Assistant: a native modal dialog inside a closed shadow root.
+  const modalRoot = document.getElementById("modal-host").attachShadow({ mode: "closed" });
+  modalRoot.innerHTML = '<dialog><p>Modal step</p><button type="button">Finish</button></dialog>';
+  const modal = modalRoot.querySelector("dialog");
+  addEventListener("fixture-modal", (e) => (e.detail === "open" ? modal.showModal() : modal.close()));
+</script>
 <label>Upload file <input type="file" id="up" onchange="document.getElementById('log').textContent='file '+this.files[0].name"></label>
 <button id="al" type="button" onclick="alert('hello'); document.getElementById('log').textContent='alert closed'">Alert me</button>
 <button id="cf" type="button" onclick="document.getElementById('log').textContent='confirm '+confirm('sure?')">Confirm me</button>

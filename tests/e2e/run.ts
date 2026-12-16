@@ -560,6 +560,30 @@ async function main(): Promise<number> {
         await checkEval("handoff-done-cleared", "String(!!document.querySelector('[data-bc-handoff-host]'))", /false/);
         await checkEval("handoff-tab-usable", "document.title", /E2E Fixture/);
       },
+      "handoff-modal": async () => {
+        // A modal dialog makes the rest of the page inert. Continue must work when the dialog was open
+        // before the card, when it opens after the card, and once it has closed under the card.
+        const modal = (detail: string) =>
+          evalJs(`dispatchEvent(new CustomEvent("fixture-modal", { detail: "${detail}" })); "${detail}"`);
+        for (const [name, steps] of [
+          ["open-before", ["open", "card"]],
+          ["open-after", ["card", "open"]],
+          ["closed-under", ["open", "card", "close"]],
+        ] as const) {
+          let pending: Promise<string> | undefined;
+          for (const step of steps) {
+            if (step === "card") {
+              pending = bc(["handoff", `E2E modal ${name}`, "--timeout", "12"], 60_000);
+              await sleep(1_500);
+            } else await modal(step);
+          }
+          await sleep(1_500);
+          await interactWithHandoff(devtools, base);
+          const done = await pending!;
+          record(`handoff-modal-${name}`, /handoff: done/.test(done), done);
+          await modal("close");
+        }
+      },
       "restricted-page": async () => {
         // Restricted chrome:// page refuses with EXTENSION_ONLY and never connects to CDP.
         await check("restricted-chrome-nav", ["nav", "chrome://version"], /EXTENSION_ONLY/);

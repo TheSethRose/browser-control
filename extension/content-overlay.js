@@ -83,6 +83,7 @@
     activeHandoff = null;
     try {
       state.observer?.disconnect();
+      clearInterval(state.timer);
     } catch {
       /* ignore */
     }
@@ -108,6 +109,40 @@
       }
     } catch {
       /* fallback to high z-index fixed positioning */
+    }
+  }
+
+  // An open modal <dialog> makes everything outside it inert, top layer included, so the card only
+  // takes clicks from inside that dialog. Dialogs often live in (closed) shadow roots.
+  function openModals(root = document, found = []) {
+    for (const el of root.querySelectorAll("*")) {
+      if (el.localName === "dialog" && el.matches(":modal")) found.push(el);
+      let shadow = el.shadowRoot;
+      try {
+        if (el instanceof HTMLElement) shadow = chrome.dom.openOrClosedShadowRoot(el);
+      } catch {
+        /* keep the open root, if any */
+      }
+      if (shadow) openModals(shadow, found);
+    }
+    return found;
+  }
+
+  // Inert elements are skipped by hit testing, so this is false whenever the card can't be clicked.
+  function isCardClickable(host, card) {
+    if (!host.isConnected) return false;
+    const r = card.getBoundingClientRect();
+    if (!r.width || !r.height) return false;
+    return host.getRootNode().elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === host;
+  }
+
+  // Put the card where it takes clicks: the page root, or the modal that blocks the rest of the page.
+  function placeCard(host, card) {
+    const root = document.documentElement || document.body;
+    for (const parent of [...openModals().reverse(), root]) {
+      if (host.parentNode !== parent) parent.appendChild(host);
+      showTopLayer(host);
+      if (isCardClickable(host, card)) return;
     }
   }
 
@@ -306,10 +341,9 @@
     shadow.appendChild(card);
 
     const root = document.documentElement || document.body;
-    root.appendChild(host);
-    showTopLayer(host);
+    placeCard(host, card);
 
-    const state = { host, observer: null, promoteScheduled: false, handoffId, message, origin: originLabel };
+    const state = { host, observer: null, timer: 0, promoteScheduled: false, handoffId, message, origin: originLabel };
 
     const schedulePromote = () => {
       if (!activeHandoff || activeHandoff !== state || state.promoteScheduled) return;
@@ -317,11 +351,7 @@
       queueMicrotask(() => {
         state.promoteScheduled = false;
         if (!activeHandoff || activeHandoff !== state) return;
-        const parent = document.documentElement || document.body;
-        if (!host.isConnected && parent) {
-          parent.appendChild(host);
-        }
-        showTopLayer(host);
+        placeCard(host, card);
       });
     };
 
@@ -358,6 +388,10 @@
       attributeFilter: ["open", "popover"],
     });
     state.observer = observer;
+    // The observer can't see dialogs opening or closing inside shadow roots.
+    state.timer = setInterval(() => {
+      if (!isCardClickable(host, card)) schedulePromote();
+    }, 500);
     activeHandoff = state;
   }
 

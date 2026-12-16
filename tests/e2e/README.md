@@ -8,7 +8,7 @@ It covers shadow DOM, two cross-origin iframes with the same URL (each input typ
 a file input, a `target="_blank"` popup, `alert` and `confirm` (accept and dismiss), a hash link, a
 simulated Cloudflare/Turnstile challenge (`CHALLENGE:` output), `handoff` (timeout clears the card;
 a person can still focus and type into a page input while the card is showing, then a trusted click
-on Continue returns `handoff: done`), restricted `chrome://` pages (refuses with `EXTENSION_ONLY`
+on Continue returns `handoff: done`; Continue also works while a modal dialog is open), restricted `chrome://` pages (refuses with `EXTENSION_ONLY`
 without touching CDP, and closes any newly created tab so the tab count stays unchanged), `close`
 (closes an agent-opened tab), `extension disable`/`enable`, and stale extension handshake reporting.
 
