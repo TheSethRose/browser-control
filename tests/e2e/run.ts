@@ -481,6 +481,11 @@ async function main(): Promise<number> {
       "file-input": async () => {
         await check("upload", ["upload", "Upload file", uploadFile], /e2e-upload\.txt/);
         await checkEval("upload-check", "document.getElementById('log').textContent", /file e2e-upload\.txt/);
+        // Cross-origin iframes: frame A's input is in a nested shadow root, frame B's in the light DOM.
+        for (const [id, frame] of [["frame-shadow", "Frame A"], ["frame-light", "Frame B"]] as const) {
+          await check(`upload-${id}`, ["upload", `${frame} file`, uploadFile], /e2e-upload\.txt/);
+          await check(`upload-${id}-check`, ["value", `${frame} received`], /e2e-upload\.txt [1-9]\d* clean/);
+        }
       },
       "hash-link": async () => {
         await check("hash-click", ["click", "Jump to section"], /./);
