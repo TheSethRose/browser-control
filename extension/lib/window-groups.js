@@ -415,9 +415,8 @@ export function createWindowGroups({
       if (knownGroupIds.delete(group.id)) await persistKnownGroups();
       return;
     }
-    if (groupTabs.some((t) => t.id === activatedTabId) || groupTabs.some((t) => isTabInHandoff(t.id))) {
-      return;
-    }
+    // Chrome switches tabs when the active tab's group collapses, so check the live state too.
+    if (groupTabs.some((t) => t.active || t.id === activatedTabId || isTabInHandoff(t.id))) return;
     await chromeApi.tabGroups.update(group.id, { collapsed: true }).catch(() => {});
   }
 
@@ -482,60 +481,65 @@ export function createWindowGroups({
 
   /**
    * After a handoff ends (done, cleared, or timeout), reactivate the user's previously
-   * active tab (and its window) only while the handoff tab's window is the focused Chrome
-   * window, and re-collapse the agent group.
+   * active tab (and its window), then re-collapse the agent group. Stops as soon as the user
+   * leaves the handoff tab or its window. Chrome has no atomic check-and-move, so a switch
+   * made while a move call is already on its way to the browser can still be overridden.
    */
   async function restoreAfterHandoff(handoffTabId, previous = null) {
-    const handoffTab = await chromeApi.tabs.get(handoffTabId).catch(() => null);
+    const [handoffTab, prevTab] = await Promise.all(
+      [handoffTabId, previous?.tabId].map((id) =>
+        typeof id === "number" ? chromeApi.tabs.get(id).catch(() => null) : null,
+      ),
+    );
     const handoffWinId = handoffTab?.windowId;
-    let handoffStillFocused = Boolean(handoffTab && handoffTab.active && typeof handoffWinId === "number");
+    if (typeof handoffWinId !== "number") return null;
 
-    if (handoffStillFocused) {
-      if (typeof chromeApi.windows?.getLastFocused === "function") {
-        const last = await chromeApi.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null);
-        if (!last || last.focused !== true || last.id !== handoffWinId) {
-          handoffStillFocused = false;
+    let userMoved = false;
+    // Never matches our own activation while a move is still pending: a same-window restore ends
+    // with it, and a cross-window restore activates a tab outside the handoff window.
+    const onActivated = ({ tabId, windowId }) => {
+      if (windowId === handoffWinId && tabId !== handoffTabId) userMoved = true;
+    };
+    const onFocusChanged = (windowId) => {
+      if (windowId !== handoffWinId) userMoved = true;
+    };
+    const userStillOnHandoff = async () => {
+      const [tab, win] = await Promise.all([
+        chromeApi.tabs.get(handoffTabId).catch(() => null),
+        chromeApi.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null),
+      ]);
+      return (
+        !userMoved &&
+        tab?.active === true &&
+        tab.windowId === handoffWinId &&
+        win?.focused === true &&
+        win.id === handoffWinId
+      );
+    };
+
+    let restored = false;
+    if (prevTab && prevTab.id !== handoffTabId) {
+      chromeApi.tabs.onActivated?.addListener(onActivated);
+      chromeApi.windows?.onFocusChanged?.addListener(onFocusChanged);
+      try {
+        if (await userStillOnHandoff()) {
+          await chromeApi.tabs.update(prevTab.id, { active: true });
+          restored = true;
+          if (prevTab.windowId !== handoffWinId) {
+            restored = await userStillOnHandoff();
+            if (restored) await chromeApi.windows.update(prevTab.windowId, { focused: true });
+          }
         }
-      } else if (typeof chromeApi.windows?.get === "function") {
-        const handoffWin = await chromeApi.windows.get(handoffWinId).catch(() => null);
-        if (!handoffWin || handoffWin.focused !== true) {
-          handoffStillFocused = false;
-        }
+      } catch {
+        restored = false;
+      } finally {
+        chromeApi.tabs.onActivated?.removeListener(onActivated);
+        chromeApi.windows?.onFocusChanged?.removeListener(onFocusChanged);
       }
     }
 
-    let restoredTab = null;
-    if (
-      handoffStillFocused &&
-      previous &&
-      typeof previous.tabId === "number" &&
-      previous.tabId !== handoffTabId
-    ) {
-      const prevTab = await chromeApi.tabs.get(previous.tabId).catch(() => null);
-      if (prevTab) {
-        const prevWinId = typeof prevTab.windowId === "number" ? prevTab.windowId : previous.windowId;
-        await chromeApi.tabs.update(prevTab.id, { active: true }).catch(() => {});
-        // The handoff window holds focus, so moving it back to the user's prior window is safe.
-        if (typeof prevWinId === "number" && prevWinId !== handoffWinId) {
-          await chromeApi.windows?.update?.(prevWinId, { focused: true }).catch(() => {});
-        }
-        if (typeof prevWinId === "number") {
-          currentActiveByWindow.set(prevWinId, prevTab.id);
-        }
-        restoredTab = prevTab;
-      }
-    }
-
-    if (typeof handoffWinId === "number") {
-      let activeInHandoffWin =
-        restoredTab && restoredTab.windowId === handoffWinId ? restoredTab.id : undefined;
-      if (activeInHandoffWin === undefined) {
-        const activeTabs = (await chromeApi.tabs.query({ active: true, windowId: handoffWinId }).catch(() => [])) || [];
-        activeInHandoffWin = activeTabs[0]?.id;
-      }
-      await collapseAgentGroupInWindow(handoffWinId, activeInHandoffWin);
-    }
-    return restoredTab ? { restoredTabId: restoredTab.id, restoredWindowId: restoredTab.windowId } : null;
+    await collapseAgentGroupInWindow(handoffWinId);
+    return restored ? { restoredTabId: prevTab.id, restoredWindowId: prevTab.windowId } : null;
   }
 
   async function handleTabActivated({ tabId, windowId }) {
