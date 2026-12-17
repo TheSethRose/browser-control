@@ -3,10 +3,10 @@
  * State lives in `<config>/browser-control/pacing.json` (dir 0700, file 0600, atomic writes).
  *
  * The agent may only slow a site down (`careful`) or return a fast site to natural. Raising a site
- * to `fast` and clearing a wall are user decisions that arrive from the extension popup only.
+ * to `fast` and clearing a wall are user decisions that arrive from the extension only.
  *
- * Payment fields use the same route: typing in one files a request, and only the user's Allow in the
- * popup opens payment fields on that site, for 10 minutes.
+ * Payment fields use the same route: typing in one files a request, and only the user's Approve on the
+ * page card (or Allow in the popup) opens payment fields on that site, for 10 minutes.
  */
 import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -358,7 +358,7 @@ export function pacingSummary(state: PacingState, now: number): PacingSummary {
 }
 
 /**
- * The user's decisions from the extension popup. Only the extension relay calls this, after the
+ * The user's decisions from the extension popup or approval card. Only the extension relay calls this, after the
  * paired handshake; no command, flag, environment variable or MCP route reaches it.
  */
 export function applyUserDecision(state: PacingState, action: string, host: string, now: number): PacingState {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
-import { createPacingClient, isPopupSender, normalizePacingSummary, pacingView, slowedUntilText } from "../extension/lib/pacing.js";
+import { autoApprovals, blockedByApprovalCard, createPacingClient, isApprovalCardSender, isPopupSender, normalizePacingSummary, pacingView, slowedUntilText } from "../extension/lib/pacing.js";
 
 const POPUP = "chrome-extension://abc/popup.html";
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -72,6 +72,36 @@ describe("extension pacing summary and view", () => {
     expect(isPopupSender({ url: `${POPUP}.evil` }, POPUP)).toBe(false);
     expect(isPopupSender({}, POPUP)).toBe(false);
   });
+});
+
+describe("approval card", () => {
+  test("only the top frame of a tab still on the named site counts as the card", () => {
+    const card = { url: "https://shop.test/pay", tab: { id: 3 }, frameId: 0 };
+    expect(isApprovalCardSender(card, "shop.test")).toBe(true);
+    expect(isApprovalCardSender({ ...card, frameId: 2 }, "shop.test")).toBe(false);
+    expect(isApprovalCardSender({ ...card, url: "https://evil.test/" }, "shop.test")).toBe(false);
+    expect(isApprovalCardSender({ ...card, tab: undefined }, "shop.test")).toBe(false);
+    expect(isApprovalCardSender({ tab: { id: 3 }, frameId: 0 }, "")).toBe(false);
+  });
+
+  test("input, script and navigation are blocked while it is up; clearing it is not", () => {
+    for (const op of ["cdp", "eval", "bc_call", "resolve_bc_node", "navigate", "reload"]) expect(blockedByApprovalCard(op)).toBe(true);
+    for (const op of ["handoff_clear", "list_tabs", "screenshot"]) expect(blockedByApprovalCard(op)).toBe(false);
+  });
+});
+
+test("Auto approves every waiting request and nothing else", () => {
+  const summary = {
+    requests: [{ host: "a.test", at: iso(NOW) }],
+    paymentRequests: [{ host: "shop.test", at: iso(NOW) }],
+    payments: [{ host: "b.test", until: iso(NOW + 1) }],
+    careful: [{ host: "c.test", until: iso(NOW + 1) }],
+  };
+  expect(autoApprovals(summary)).toEqual([
+    { action: "approvePayment", host: "shop.test" },
+    { action: "approveFast", host: "a.test" },
+  ]);
+  expect(autoApprovals(null)).toEqual([]);
 });
 
 describe("extension pacing client", () => {

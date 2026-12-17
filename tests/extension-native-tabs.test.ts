@@ -1594,8 +1594,13 @@ describe("status notice", () => {
 describe("settings normalisation", () => {
   test("old stored settings load with group defaults", () => {
     const s = normalizeSettings({ tabGroupMode: "none", autoCollapse: false, idleCleanupMinutes: 0, muteAgentTabs: true });
-    expect(s).toEqual({ profileName: "", tabGroupMode: "none", groupName: "Agents", groupColor: "blue", autoCollapse: false, idleCleanupMinutes: 0, muteAgentTabs: true, returnToTab: true });
+    expect(s).toEqual({ approvals: "ask", profileName: "", tabGroupMode: "none", groupName: "Agents", groupColor: "blue", autoCollapse: false, idleCleanupMinutes: 0, muteAgentTabs: true, returnToTab: true });
     expect(normalizeSettings({})).toEqual(DEFAULT_SETTINGS);
+  });
+
+  test("approvals ask unless the setting is exactly auto", () => {
+    expect(normalizeSettings({ approvals: "auto" }).approvals).toBe("auto");
+    for (const approvals of ["ask", "AUTO", true, null, undefined]) expect(normalizeSettings({ approvals }).approvals).toBe("ask");
   });
 
   test("profile name is trimmed, capped and stripped of control characters; empty stays empty", () => {

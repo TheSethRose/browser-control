@@ -3,6 +3,7 @@ export const GROUP_NAME_MAX = 40;
 export const PROFILE_NAME_MAX = 40;
 
 export const DEFAULT_SETTINGS = {
+  approvals: "ask", // "ask" | "auto": who answers payment and fast-mode requests
   profileName: "", // shown by `extension browsers`; empty = none
   tabGroupMode: "shared", // "shared" | "none"
   groupName: "Agents",
@@ -33,6 +34,7 @@ export function normalizeProfileName(raw) {
 }
 
 export function normalizeSettings(raw = {}) {
+  const approvals = raw.approvals === "auto" ? "auto" : "ask";
   const profileName = normalizeProfileName(raw.profileName);
   const tabGroupMode = raw.tabGroupMode === "none" ? "none" : "shared";
   const groupName = normalizeGroupName(raw.groupName);
@@ -47,5 +49,5 @@ export function normalizeSettings(raw = {}) {
         : DEFAULT_SETTINGS.idleCleanupMinutes;
   const muteAgentTabs = raw.muteAgentTabs === true;
   const returnToTab = raw.returnToTab !== false;
-  return { profileName, tabGroupMode, groupName, groupColor, autoCollapse, idleCleanupMinutes, muteAgentTabs, returnToTab };
+  return { approvals, profileName, tabGroupMode, groupName, groupColor, autoCollapse, idleCleanupMinutes, muteAgentTabs, returnToTab };
 }

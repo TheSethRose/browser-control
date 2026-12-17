@@ -202,9 +202,12 @@ The dropdown shows a card per pending request (Allow / Deny), and Settings lists
 is not natural (remove a fast level, clear a wall). Those clicks travel as `pacing` messages over
 the paired, authenticated relay connection; an older daemon or extension ignores them.
 
-Payment fields use the same dropdown. The first `type` or `fill` into one types nothing, returns
-`NEEDS_APPROVAL`, and adds a card. Allow opens payment fields on that site (host[:port]) for
-10 minutes; Stop in Settings ends it early. Filled payment fields are treated as secret and are not
+Payment fields ask on the page. The first `type` or `fill` into one brings the tab forward, shows a
+card with Approve and Deny, and waits up to 90 seconds. Approve opens payment fields on that site
+(host[:port]) for 10 minutes and the same command goes on typing; Deny returns `REFUSED`. With no
+answer it types nothing and returns `NEEDS_APPROVAL`. Agent commands can't click or script the tab
+while the card is up. With Approvals set to Auto in Settings, no card shows and the command goes
+straight on. The dropdown shows the same request, and Stop in Settings ends an approval early. Filled payment fields are treated as secret and are not
 read back. No command can allow it.
 
 One long-running process answers requests over a Unix socket. Every command starts the
@@ -343,7 +346,8 @@ On extension tabs:
   tab group with **View tabs**, and **Close agent tabs**. In `Shared tabs only`,
   **Share this tab** / **Stop sharing this tab** works on the current tab, and shared tabs
   show an `ON` badge.
-- The gear opens Settings: profile name, group agent tabs, group name, colour and auto-collapse, idle
+- The gear opens Settings: profile name, approvals (`Ask` shows you each payment and fast-mode request,
+  `Auto` approves them all for you), group agent tabs, group name, colour and auto-collapse, idle
   cleanup, muting, and whether a finished handoff returns you to your previous tab (on by default).
   **Connection details** holds manual pairing (port and relay token),
   **Reconnect**, and **Detach debugger**. Right-click the icon, then **Options**, opens the

@@ -17,7 +17,7 @@ import {
   verifyHmacHex,
 } from "./lib/pairing.js";
 import { dottedIcon } from "./lib/icon-dot.js";
-import { createPacingClient, isPopupSender } from "./lib/pacing.js";
+import { autoApprovals, blockedByApprovalCard, createPacingClient, isApprovalCardSender, isPopupSender } from "./lib/pacing.js";
 import { createSessionTabs, validSessionKey } from "./lib/session-tabs.js";
 import { DEFAULT_SETTINGS, SETTINGS_KEYS, normalizeSettings } from "./lib/settings.js";
 import { closeFault, firstAgentTab, statusNotice } from "./lib/status-notice.js";
@@ -448,7 +448,15 @@ function originOfUrl(rawUrl) {
   }
 }
 
-async function sendHandoffOverlay(tabId, message, origin, handoffId) {
+function hostOfUrl(rawUrl) {
+  try {
+    return new URL(String(rawUrl || "")).host;
+  } catch {
+    return "";
+  }
+}
+
+async function sendHandoffOverlay(tabId, { message, origin, handoffId, approvalHost }) {
   try {
     await ensureOverlayInjected(tabId);
     await chrome.tabs.sendMessage(tabId, {
@@ -456,13 +464,15 @@ async function sendHandoffOverlay(tabId, message, origin, handoffId) {
       handoffId,
       message,
       origin,
+      approval: approvalHost !== undefined,
     });
   } catch (err) {
     throw scriptingError(err, tabId);
   }
 }
 
-export async function handoffStart(tabId, rawMessage, rawHandoffId) {
+/** With `approvalHost` the card has Approve and Deny for payment fields on that site instead of Continue. */
+export async function handoffStart(tabId, rawMessage, rawHandoffId, approvalHost) {
   assertTabAllowed(tabId);
   if (handoffTabs.has(tabId)) {
     throw new Error(`HANDOFF_IN_PROGRESS: tab ${tabId} already has an active handoff`);
@@ -478,6 +488,7 @@ export async function handoffStart(tabId, rawMessage, rawHandoffId) {
     message,
     origin: "",
     notifId,
+    approvalHost,
     previousTabId: undefined,
     previousWindowId: undefined,
   };
@@ -487,6 +498,9 @@ export async function handoffStart(tabId, rawMessage, rawHandoffId) {
   try {
     const tab = await chrome.tabs.get(tabId);
     entry.origin = originOfUrl(tab?.url || "");
+    if (approvalHost !== undefined && hostOfUrl(tab?.url) !== approvalHost) {
+      throw new Error(`INPUT_INVALID: tab ${tabId} is not on ${approvalHost}`);
+    }
     tabCleanup.touchTab(tabId);
     const previous = await windowGroups.captureActiveTabForRestore(tabId).catch(() => null);
     if (previous) {
@@ -495,7 +509,7 @@ export async function handoffStart(tabId, rawMessage, rawHandoffId) {
     }
     await windowGroups.expandGroupForTab(tabId);
     expanded = true;
-    await sendHandoffOverlay(tabId, message, entry.origin, handoffId);
+    await sendHandoffOverlay(tabId, entry);
   } catch (err) {
     if (handoffTabs.get(tabId) === entry) {
       handoffTabs.delete(tabId);
@@ -515,9 +529,9 @@ export async function handoffStart(tabId, rawMessage, rawHandoffId) {
       await chrome.notifications.create(notifId, {
         type: "basic",
         iconUrl: HANDOFF_ICON_DATA_URL,
-        title: "Browser Control — Your turn",
+        title: approvalHost === undefined ? "Browser Control — Your turn" : "Browser Control — Approval needed",
         message: entry.origin ? `${entry.origin}\n${message}` : message,
-        buttons: [{ title: "Continue" }],
+        ...(approvalHost === undefined ? { buttons: [{ title: "Continue" }] } : {}),
         requireInteraction: true,
       });
     } catch {
@@ -552,9 +566,37 @@ export async function handoffClear(tabId, expectedHandoffId) {
   return { ok: true, tabId, handoffId: current.handoffId, cleared: true };
 }
 
+/** Show the Approve/Deny card. It goes away on its own if the daemon that asked is gone. */
+async function approvalStart(tabId, params) {
+  const host = String(params.host || "");
+  if (host === "") throw new Error("INPUT_INVALID: host is required");
+  if (settings.approvals === "auto") {
+    assertTabAllowed(tabId);
+    await pacingClient.request("approvePayment", host);
+    return { ok: true, tabId, auto: true };
+  }
+  const started = await handoffStart(tabId, `Let the agent fill in payment details on ${host} for 10 minutes?`, params.handoffId, host);
+  const ms = Math.min(Math.max(Number(params.timeoutMs) || 90_000, 1_000), 600_000);
+  setTimeout(() => handoffClear(tabId, started.handoffId).catch(() => {}), ms + 5_000);
+  return started;
+}
+
+/** A click on the Approve/Deny card. The decision takes the same paired route to the daemon as the popup's. */
+async function decideApproval(msg, sender) {
+  const tabId = sender?.tab?.id;
+  const entry = handoffTabs.get(tabId);
+  if (entry?.approvalHost === undefined || entry.handoffId !== msg.handoffId) return { ok: false, gone: true };
+  if (!isApprovalCardSender(sender, entry.approvalHost)) return { ok: false, gone: true };
+  const summary = await pacingClient.request(msg.approve === true ? "approvePayment" : "denyPayment", entry.approvalHost);
+  if (!summary) return { ok: false };
+  await handoffClear(tabId, entry.handoffId);
+  return { ok: true };
+}
+
 export async function completeHandoff(tabId, expectedHandoffId) {
   const current = handoffTabs.get(tabId);
-  if (!current) return { ok: true, completed: false };
+  // An approval card ends only with Approve or Deny.
+  if (!current || current.approvalHost !== undefined) return { ok: true, completed: false };
   if (typeof expectedHandoffId !== "string" || expectedHandoffId === "" || current.handoffId !== expectedHandoffId) {
     return { ok: true, completed: false };
   }
@@ -1352,6 +1394,9 @@ async function handleRequest(msg) {
     if (String(own?.url || own?.pendingUrl || "").startsWith(chrome.runtime.getURL(""))) {
       throw new Error("REFUSED: Browser Control's own pages are for the user only.");
     }
+    if (handoffTabs.get(tabId)?.approvalHost !== undefined && blockedByApprovalCard(op)) {
+      throw new Error(`APPROVAL_PENDING: tab ${tabId} is waiting for the user to click Approve or Deny.`);
+    }
     tabCleanup.touchTab(tabId);
   }
   if (typeof params.url === "string" && params.url.startsWith(chrome.runtime.getURL(""))) {
@@ -1420,6 +1465,10 @@ async function handleRequest(msg) {
 
     case "handoff_start": {
       return await handoffStart(tabId, params.message, params.handoffId);
+    }
+
+    case "approval_start": {
+      return await approvalStart(tabId, params);
     }
 
     case "handoff_clear": {
@@ -1626,6 +1675,9 @@ async function handleRequest(msg) {
 const pacingClient = createPacingClient({
   send: (obj) => sendJsonTo([...connections.values()].find((c) => c.state === "ready"), obj),
   onSummary: (summary) => {
+    if (settings.approvals === "auto") {
+      for (const { action, host } of autoApprovals(summary)) pacingClient.request(action, host).catch(() => {});
+    }
     const waiting = summary.requests.length + summary.paymentRequests.length;
     if (waiting === approvalsPending) return;
     approvalsPending = waiting;
@@ -1937,9 +1989,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // Re-show handoff overlay if the user navigates during a multi-step login/2FA handoff.
   if (changeInfo.status === "complete" && handoffTabs.has(tabId)) {
     const info = handoffTabs.get(tabId);
-    const origin = originOfUrl(tab?.url || info.origin);
-    info.origin = origin;
-    sendHandoffOverlay(tabId, info.message, origin, info.handoffId).catch(() => {});
+    if (info.approvalHost !== undefined && hostOfUrl(tab?.url) !== info.approvalHost) {
+      handoffClear(tabId, info.handoffId).catch(() => {});
+      return;
+    }
+    info.origin = originOfUrl(tab?.url || info.origin);
+    sendHandoffOverlay(tabId, info).catch(() => {});
   }
 });
 
@@ -1964,7 +2019,9 @@ function parseHandoffNotificationId(notifId) {
 if (chrome.notifications?.onClicked) {
   chrome.notifications.onClicked.addListener((notifId) => {
     const parsed = parseHandoffNotificationId(notifId);
-    if (parsed) completeHandoff(parsed.tabId, parsed.handoffId).catch(() => {});
+    if (!parsed) return;
+    if (handoffTabs.get(parsed.tabId)?.approvalHost !== undefined) windowGroups.expandGroupForTab(parsed.tabId).catch(() => {});
+    else completeHandoff(parsed.tabId, parsed.handoffId).catch(() => {});
   });
 }
 
@@ -2049,12 +2106,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
 
+    if (msg?.type === "bc:approval-decision") {
+      sendResponse(await decideApproval(msg, sender));
+      return;
+    }
+
     if (msg.type === "status") {
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
       const activeId = activeTab?.id;
       const ports = connectedPorts();
       const activeHandoffs = [];
       for (const [tid, info] of handoffTabs) {
+        // The popup shows an approval as its own Allow/Deny card.
+        if (info.approvalHost !== undefined) continue;
         activeHandoffs.push({ tabId: tid, handoffId: info.handoffId, message: info.message, origin: info.origin });
       }
       sendResponse({
@@ -2081,8 +2145,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     } else if (msg.type === "setSettings") {
       // A just-started worker still holds defaults; saving over them would wipe the stored settings.
       if (!configLoaded) await loadConfig();
-      settings = normalizeSettings({ ...settings, ...(msg.settings || {}) });
+      const patch = { ...(msg.settings || {}) };
+      if (!isPopupSender(sender, chrome.runtime.getURL("popup.html"))) delete patch.approvals;
+      const before = settings.approvals;
+      settings = normalizeSettings({ ...settings, ...patch });
       await chrome.storage.local.set({ ...settings });
+      if (settings.approvals !== before) {
+        // Auto answers what is already waiting. Back to Ask also ends the payment approvals still running.
+        const summary = await pacingClient.request("summary");
+        if (settings.approvals === "ask") for (const p of summary?.payments ?? []) await pacingClient.request("denyPayment", p.host);
+      }
       scheduleIdleSweepTimer();
       sendResponse({ ok: true, settings: { ...settings } });
     } else if (msg.type === "completeHandoff" && typeof msg.tabId === "number") {

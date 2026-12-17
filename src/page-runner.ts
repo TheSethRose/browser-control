@@ -143,6 +143,8 @@ const PAGE_ACTIONS = [
 ] as const;
 
 const DEFAULT_HANDOFF_TIMEOUT_MS = 10 * 60 * 1000;
+/** How long a typing command waits on the Approve card. Under the 2 minutes agent shells allow a command. */
+const APPROVAL_WAIT_MS = 90_000;
 const CHALLENGE_WAIT_MAX_MS = 8_000;
 const CHALLENGE_POLL_MS = 500;
 const CHALLENGE_PROBE_RESERVE_MS = 250;
@@ -3157,8 +3159,37 @@ export function createPageHelperHandler(
   }
 
   /**
-   * Run a typing guard. A payment field passes only while the user's Allow for the tab's current site runs;
-   * otherwise the request is filed for the Browser Control dropdown. No command can allow it.
+   * Show the Approve/Deny card in the tab and wait for the user's answer, from the card or the dropdown.
+   * The answer is read from the pacing state, which only the extension's paired relay can open.
+   */
+  async function askOnPage(host: string, targetId: string | undefined, file: string): Promise<"approved" | "denied" | "no-answer" | "no-card"> {
+    const extRequest =
+      options.extensionRequest ??
+      ((globalThis as Record<symbol, unknown>)[EXTENSION_REQUEST_SYMBOL] as ExtensionRequestFn | undefined);
+    if (!extRequest || extensionTabOf(targetId) === undefined) return "no-card";
+    const handoffId = randomUUID();
+    try {
+      await extRequest("approval_start", { targetId, host, handoffId, timeoutMs: APPROVAL_WAIT_MS });
+    } catch {
+      return "no-card";
+    }
+    try {
+      const deadline = now() + APPROVAL_WAIT_MS;
+      while (now() < deadline) {
+        const state = loadPacing(file);
+        if (paymentAllowed(state, host, now())) return "approved";
+        if (!state.payments[host]) return "denied";
+        await pause(250);
+      }
+      return "no-answer";
+    } finally {
+      await extRequest("handoff_clear", { targetId, handoffId }).catch(() => {});
+    }
+  }
+
+  /**
+   * Run a typing guard. A payment field passes only while the user's approval for the tab's current site runs;
+   * otherwise the user is asked on the page, with the Browser Control dropdown as the fallback. No command can allow it.
    */
   async function guardField(
     check: (payOk: boolean) => Promise<InvokeResult>,
@@ -3168,18 +3199,26 @@ export function createPageHelperHandler(
     const file = options.pacingFile;
     if (res.ok || !file || !/REFUSED: .* is a payment field/.test(res.error.message)) return { res, payOk: false };
     // Read the host from the tab itself: a remembered one could be the site before a redirect.
-    const read = await readProperty("host", targetId, { isolated: true, timeoutMs: 1_500 });
-    const host = read.ok ? valueOf(read).toLowerCase() : "";
+    const readHost = async (): Promise<string> => {
+      const read = await readProperty("host", targetId, { isolated: true, timeoutMs: 1_500 });
+      return read.ok ? valueOf(read).toLowerCase() : "";
+    };
+    const host = await readHost();
     if (host === "") return { res, payOk: false };
     if (paymentAllowed(loadPacing(file), host, now())) return { res: await check(true), payOk: true };
     updatePacing(file, (s) => requestPayment(s, host, now()), now());
-    return {
-      res: failure(
-        "EXECUTION_FAILED",
-        `NEEDS_APPROVAL: payment field on ${host}. Nothing was typed. Ask the user to click the Browser Control toolbar icon and Allow payment details on ${host} (lasts 10 minutes), then run this again.`,
-      ),
-      payOk: false,
-    };
+    const answer = await askOnPage(host, targetId, file);
+    // The tab may have moved to another site while the card was up; the approval covers only the one it named.
+    if (answer === "approved" && (await readHost()) === host) return { res: await check(true), payOk: true };
+    const why =
+      answer === "denied"
+        ? `REFUSED: the user denied payment details on ${host}. Nothing was typed. Don't ask again unless the user says to.`
+        : answer === "approved"
+          ? `NEEDS_APPROVAL: the tab left ${host} before the answer. Nothing was typed. Take a new snap.`
+          : answer === "no-answer"
+            ? `NEEDS_APPROVAL: payment field on ${host}. Nothing was typed. The user has not answered the Approve card. Ask them to watch for it in the tab, then run this again.`
+            : `NEEDS_APPROVAL: payment field on ${host}. Nothing was typed. Ask the user to click the Browser Control toolbar icon and Allow payment details on ${host} (lasts 10 minutes), then run this again.`;
+    return { res: failure("EXECUTION_FAILED", why), payOk: false };
   }
 
   /** Remember a captcha or rate-limit wall this result reports, then add the `# careful:` line on a careful host. */

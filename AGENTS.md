@@ -19,18 +19,16 @@ typecheck, and tests on every PR into `main` and on every push to `main`.
 
 ### Hard rules
 
-- Never edit, check out a branch in, reset, stash, or rename anything in the live `main` checkout
-  (`~/Developer/tools/browser-control`). Agents use it live: the skill symlinks and running
-  daemons load `runtime/cli.js` from it. Work only in git worktrees; update the live checkout
-  with a fast-forward pull.
-- Never commit or push straight to `main`. Never tag. Never publish a release.
-- Slice branches branch from the latest `main` and merge back by PR (squash) after CI and review
-  pass. Delete the branch after the merge.
+- Fix things in the `main` checkout (`~/Developer/tools/browser-control`), commit to `main`, and push.
+  No branch, worktree, or PR unless the user asks for one. Never force-push.
+- Agents and running daemons load `runtime/cli.js` from that checkout, so commit the rebuilt runtime
+  together with the source change.
+- Never tag. Never publish a release.
 - Remove no feature. The parity checklist in `docs/PLAN.md` section 3 is the contract.
 - No GPL code. Third-party MIT code keeps its notice in `LICENSE`.
 - Never commit `extension/pairing.json`, tokens, or relay secrets.
 
-### Worktrees
+### Worktrees (only when the user asks for one)
 
 - `@agent-software/core` resolves as `file:../agent-software/core`, so every worktree needs an
   `agent-software` folder or symlink beside it. Create slice worktrees as siblings of the live

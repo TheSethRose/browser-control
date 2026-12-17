@@ -112,15 +112,15 @@ type DomNode = {
   shadowRoots?: DomNode[];
 };
 
-function findHandoffButton(node: DomNode, insideHost = false): number | undefined {
+function findHandoffButton(node: DomNode, insideHost = false, label = "Continue"): number | undefined {
   const isHost = (node.attributes ?? []).includes("data-bc-handoff-host");
   const inHost = insideHost || isHost;
   if (inHost && node.nodeName === "BUTTON") {
     const text = (node.children ?? []).map((c) => c.nodeValue ?? "").join("");
-    if (text.trim() === "Continue") return node.nodeId;
+    if (text.trim() === label) return node.nodeId;
   }
   for (const child of [...(node.shadowRoots ?? []), ...(node.children ?? [])]) {
-    const hit = findHandoffButton(child, inHost);
+    const hit = findHandoffButton(child, inHost, label);
     if (hit !== undefined) return hit;
   }
   return undefined;
@@ -130,6 +130,7 @@ async function interactWithHandoff(
   cdp: Cdp,
   urlPrefix: string,
   typeOpts?: { selector: string; text: string },
+  label = "Continue",
 ): Promise<{ clicked: string; typedValue?: string; cardUpDuringType?: boolean }> {
   for (let i = 0; i < 40; i++) {
     const { targetInfos } = await cdp.send("Target.getTargets");
@@ -138,7 +139,7 @@ async function interactWithHandoff(
       const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: page.targetId, flatten: true });
       try {
         const { root } = await cdp.send("DOM.getDocument", { depth: -1, pierce: true }, sessionId);
-        const nodeId = findHandoffButton(root);
+        const nodeId = findHandoffButton(root, false, label);
         if (nodeId === undefined) continue;
 
         let typedValue: string | undefined;
@@ -196,7 +197,7 @@ async function interactWithHandoff(
     }
     await sleep(250);
   }
-  return { clicked: "Continue button never appeared" };
+  return { clicked: `${label} button never appeared` };
 }
 
 /** Run `fn` against the first tab whose URL starts with `urlPrefix`, over the test's own DevTools socket. */
@@ -792,7 +793,7 @@ async function main(): Promise<number> {
         if (longTab) await bc(["close", longTab]);
       },
       "payment-approval": async () => {
-        // Payment fields stay empty until the user clicks Allow in the real popup; then they fill, unread.
+        // Payment fields stay empty until the user answers the card on the page or in the popup; then they fill, unread.
         await bc(["call", "clear_target"]);
         const opened = await check("payment-nav", ["nav", `${base}/payment`], /E2E Payment/);
         const tab = /"targetId":"(extension:[^"]+)"/.exec(opened)?.[1];
@@ -800,9 +801,30 @@ async function main(): Promise<number> {
         const host = new URL(base).host;
         const fields = JSON.stringify({ "Card number": "4242424242424242", "Expiration date": "12/30", CVV: "937" });
         const values = "['num','exp','cvv'].map(i=>document.getElementById(i).value).join('|')";
-        await check("payment-asks-first", ["fill", fields, ...at], /NEEDS_APPROVAL: payment field on \S+\. Nothing was typed/);
+        const cardUp = () =>
+          onPage(devtools, `${base}/payment`, async (w) => {
+            for (let i = 0; i < 60; i++) {
+              if (await w.evaluate("!!document.querySelector('[data-bc-handoff-host]')")) return true;
+              await sleep(100);
+            }
+            return false;
+          });
+        const firstFill = bc(["fill", fields, ...at]);
+        record("payment-card-shows", await cardUp(), "card on the page");
+        for (const [name, args] of [
+          ["click", ["click", "--xy", "1100,800"]],
+          ["key", ["key", "Enter"]],
+          ["eval", ["eval", "1"]],
+        ] as const) {
+          await check(`payment-card-blocks-${name}`, [...args, ...at], /APPROVAL_PENDING/);
+        }
+        record("payment-card-deny", (await interactWithHandoff(devtools, `${base}/payment`, undefined, "Deny")).clicked === "clicked", "Deny");
+        const refused = await firstFill;
+        record("payment-denied", /REFUSED: the user denied payment details/.test(refused), refused);
         await checkEval("payment-empty-before", `'['+${values}+']'`, /\[\|\|\]/);
-        await check("payment-still-asks", ["type", "CVV", "937", ...at], /NEEDS_APPROVAL/);
+        const secondFill = bc(["fill", fields, ...at]);
+        record("payment-card-approve", (await interactWithHandoff(devtools, `${base}/payment`, undefined, "Approve")).clicked === "clicked", "Approve");
+        const filled = await secondFill;
         const targets = (await devtools.send("Target.getTargets")).targetInfos as Array<{ type: string; url: string }>;
         const origin = /^chrome-extension:\/\/[a-p]{32}/.exec(targets.find((x) => x.type === "service_worker")?.url ?? "")?.[0];
         const { targetId } = await devtools.send("Target.createTarget", { url: `${origin}/popup.html`, background: true });
@@ -823,18 +845,42 @@ async function main(): Promise<number> {
               )
             )?.result?.value ?? "",
           );
-        const card = await press("pacingRequests", "Allow");
-        record("payment-popup-card", card.includes(`fill in payment details on ${host}`), card);
-        const filled = await check("payment-fills-after-allow", ["fill", fields, ...at], /3\. /);
-        record("payment-fill-complete", !/FAILED|STOPPED|NEEDS_APPROVAL/.test(filled), filled);
+        record("payment-fill-complete", /3\. /.test(filled) && !/FAILED|STOPPED|NEEDS_APPROVAL|REFUSED/.test(filled), filled);
         await checkEval("payment-values", values, /4242424242424242\|12\/30\|937/);
         const seen = `${filled}\n${await bc(["value", "CVV", ...at])}\n${await bc(["snap", ...at])}`;
         record("payment-never-read-back", !/4242424242424242|937|12\/30/.test(seen), seen);
         await checkEval("payment-not-submitted", "'n='+(window.__submitted||0)", /n=0/);
         const rows = await press("pacingRows", "Stop");
         record("payment-stop-row", rows.includes("Payment details allowed until"), rows);
-        await check("payment-asks-after-stop", ["type", "CVV", "937", ...at], /NEEDS_APPROVAL/);
-        await press("pacingRequests", "Deny");
+        // The popup still answers the same request, and the waiting command and its card follow.
+        for (const [label, expected] of [["Deny", /REFUSED: the user denied/], ["Allow", /type e\d+|~ e\d+/]] as const) {
+          const typing = bc(["type", "CVV", "937", ...at]);
+          await cardUp();
+          const card = await press("pacingRequests", label);
+          record(`payment-popup-${label.toLowerCase()}-card`, card.includes(`fill in payment details on ${host}`), card);
+          const typed = await typing;
+          record(`payment-popup-${label.toLowerCase()}`, expected.test(typed), typed);
+        }
+        await checkEval("payment-card-gone", "String(!!document.querySelector('[data-bc-handoff-host]'))", /false/);
+        // Auto in Settings: no card, the command goes straight on. Back to Ask ends what Auto opened.
+        const setApprovals = async (value: string) => {
+          await devtools.send(
+            "Runtime.evaluate",
+            { expression: `(()=>{const s=document.getElementById('approvals');s.value='${value}';s.dispatchEvent(new Event('change'));})()` },
+            sessionId,
+          );
+          await sleep(1000);
+        };
+        await press("pacingRows", "Stop");
+        await setApprovals("auto");
+        await check("payment-auto-types", ["type", "CVV", "411", ...at], /type e\d+|~ e\d+/);
+        await checkEval("payment-auto-value", "document.getElementById('cvv').value", /411/);
+        await setApprovals("ask");
+        const asked = bc(["type", "CVV", "937", ...at]);
+        record("payment-ask-again", await cardUp(), "card on the page");
+        await interactWithHandoff(devtools, `${base}/payment`, undefined, "Deny");
+        const askedOut = await asked;
+        record("payment-ask-denied", /REFUSED: the user denied/.test(askedOut), askedOut);
         await devtools.send("Target.closeTarget", { targetId }).catch(() => {});
         if (tab) await bc(["close", tab]);
       },

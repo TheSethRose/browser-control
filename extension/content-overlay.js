@@ -142,7 +142,7 @@
   // turns its menu off when another popover keeps going back on top of it.
   function isCardClickable(host, card) {
     if (!host.isConnected) return false;
-    return [card, card.querySelector(".btn")].every((el) => {
+    return [card, ...card.querySelectorAll(".btn")].every((el) => {
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) return false;
       const hit = host.getRootNode().elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
@@ -177,7 +177,7 @@
     return svg;
   }
 
-  function mountHandoffOverlay(message, originLabel, handoffId) {
+  function mountHandoffOverlay(message, originLabel, handoffId, approval = false) {
     teardownHandoff();
 
     const host = document.createElement("div");
@@ -297,6 +297,22 @@
       .btn:hover {
         background: var(--accent-hover);
       }
+      .actions {
+        display: flex;
+        gap: 8px;
+      }
+      .btn.secondary {
+        background: transparent;
+        color: var(--text);
+        box-shadow: inset 0 0 0 1px var(--muted);
+      }
+      .btn.secondary:hover {
+        background: color-mix(in srgb, var(--text) 8%, transparent);
+      }
+      .btn:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
       .btn:focus-visible {
         outline: 2px solid var(--focus);
         outline-offset: 2px;
@@ -309,13 +325,13 @@
     const card = document.createElement("div");
     card.className = "card";
     card.setAttribute("role", "dialog");
-    card.setAttribute("aria-label", "Your turn");
+    card.setAttribute("aria-label", approval ? "Approval needed" : "Your turn");
 
     const header = document.createElement("div");
     header.className = "header";
     const title = document.createElement("div");
     title.className = "title";
-    title.textContent = "Your turn";
+    title.textContent = approval ? "Approval needed" : "Your turn";
     header.appendChild(svgIcon(HAND_ICON, 18));
     header.appendChild(title);
 
@@ -327,15 +343,30 @@
     msg.className = "msg";
     msg.textContent = String(message || "Complete this step, then click Continue.");
 
-    const btn = document.createElement("button");
-    btn.className = "btn";
-    btn.type = "button";
-    btn.textContent = "Continue";
-    btn.appendChild(svgIcon(ARROW_ICON, 16));
-    btn.addEventListener("click", (ev) => {
-      // Gate completion strictly on trusted user/input clicks so page scripts cannot dismiss handoff.
-      if (!ev.isTrusted) return;
-      ev.stopPropagation();
+    const button = (label, className, onClick) => {
+      const el = document.createElement("button");
+      el.className = className;
+      el.type = "button";
+      el.textContent = label;
+      el.addEventListener("click", (ev) => {
+        // Only trusted user/input clicks count, so page scripts cannot answer the card.
+        if (!ev.isTrusted) return;
+        ev.stopPropagation();
+        onClick();
+      });
+      return el;
+    };
+
+    const decide = async (approve) => {
+      const buttons = [...actions.querySelectorAll(".btn")];
+      for (const b of buttons) b.disabled = true;
+      const res = await chrome.runtime.sendMessage({ type: "bc:approval-decision", handoffId, approve }).catch(() => null);
+      if (activeHandoff?.handoffId !== handoffId) return;
+      if (res?.ok || res?.gone) teardownHandoff();
+      else for (const b of buttons) b.disabled = false;
+    };
+
+    const finish = () => {
       const doneId = activeHandoff?.handoffId;
       teardownHandoff();
       try {
@@ -343,12 +374,24 @@
       } catch {
         /* ignore */
       }
-    });
+    };
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+    if (approval) {
+      actions.append(button("Deny", "btn secondary", () => decide(false)), button("Approve", "btn", () => decide(true)));
+      // Keep the page's focus where the agent left it, for `type --focused`.
+      actions.addEventListener("mousedown", (ev) => ev.preventDefault());
+    } else {
+      const btn = button("Continue", "btn", finish);
+      btn.appendChild(svgIcon(ARROW_ICON, 16));
+      actions.append(btn);
+    }
 
     card.appendChild(header);
     card.appendChild(origin);
     card.appendChild(msg);
-    card.appendChild(btn);
+    card.appendChild(actions);
 
     shadow.appendChild(style);
     shadow.appendChild(edge);
@@ -414,7 +457,7 @@
       return false;
     }
     if (msg.type === "bc:handoff-start") {
-      mountHandoffOverlay(msg.message, msg.origin, msg.handoffId);
+      mountHandoffOverlay(msg.message, msg.origin, msg.handoffId, msg.approval === true);
       sendResponse({ ok: true });
       return false;
     }

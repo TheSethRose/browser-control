@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -204,5 +204,72 @@ describe("change hook", () => {
       stop();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("payment approval card", () => {
+  const dir = mkdtempSync(join(tmpdir(), "bc-approval-card-"));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  let n = 0;
+
+  /** Types into a focused payment field on shop.test. `onWait` runs at each pause while the card is up. */
+  async function typeInto(opts: { target?: string; startError?: string; onWait?: (file: string, setHost: (h: string) => void) => void }) {
+    const file = join(dir, `${n++}.json`);
+    let host = "shop.test";
+    let t = NOW;
+    const ops: string[] = [];
+    const typed: string[] = [];
+    const invoke = async (op: string, input: Record<string, unknown> = {}) => {
+      const text = JSON.stringify(input);
+      if (op === "execute_cdp" && text.includes("Input.")) typed.push(text);
+      if (text.includes("location.host")) return { ok: true, data: { value: host } } as never;
+      return { ok: true, data: { value: "" } } as never;
+    };
+    const bcCall = async (input: { steps: Array<{ method: string; args?: unknown[] }> }) => {
+      const step = input.steps.find((x) => x.method === "guardFocused");
+      if (step && step.args?.[0] !== true) throw new Error("REFUSED: the focused field is a payment field; the user must allow it first");
+      return { value: step ? "ok" : host };
+    };
+    const handle = createPageHelperHandler(invoke, undefined, undefined, {
+      pacingFile: file,
+      now: () => t,
+      sleep: async (ms: number) => {
+        t += ms;
+        if (ops.at(-1) === "approval_start") opts.onWait?.(file, (h) => (host = h));
+      },
+      bcCall: bcCall as never,
+      extensionRequest: async (op: string) => {
+        ops.push(op);
+        if (op === "approval_start" && opts.startError) throw new Error(opts.startError);
+        return { ok: true };
+      },
+    });
+    const res = await handle("type", { focused: true, text: "937", fast: true, quiet: true }, opts.target ?? "extension:7");
+    return { res, ops, typed, message: res.ok ? "" : res.error.message, waited: t - NOW };
+  }
+  const answer = (action: string) => (file: string) => {
+    updatePacing(file, (s) => applyUserDecision(s, action, "shop.test", NOW), NOW);
+  };
+
+  test("Approve lets the same command go on and type", async () => {
+    const r = await typeInto({ onWait: answer("approvePayment") });
+    expect(r.message).toBe("");
+    expect(r.ops).toEqual(["approval_start", "handoff_clear"]);
+    expect(r.typed.length).toBeGreaterThan(0);
+  });
+
+  test("Deny, no answer, a tab that moved, and no card all type nothing", async () => {
+    const denied = await typeInto({ onWait: answer("denyPayment") });
+    expect(denied.message).toStartWith("REFUSED: the user denied payment details on shop.test");
+    const silent = await typeInto({});
+    expect(silent.message).toContain("has not answered the Approve card");
+    expect(silent.waited).toBeGreaterThanOrEqual(90_000);
+    const moved = await typeInto({ onWait: (file, setHost) => (answer("approvePayment")(file), setHost("evil.test")) });
+    expect(moved.message).toStartWith("NEEDS_APPROVAL: the tab left shop.test");
+    const old = await typeInto({ startError: 'INPUT_INVALID: unknown extension op "approval_start"' });
+    expect(old.message).toContain("click the Browser Control toolbar icon");
+    expect(old.ops).toEqual(["approval_start"]);
+    for (const r of [denied, silent, moved]) expect(r.ops).toEqual(["approval_start", "handoff_clear"]);
+    for (const r of [denied, silent, moved, old]) expect(r.typed).toEqual([]);
   });
 });

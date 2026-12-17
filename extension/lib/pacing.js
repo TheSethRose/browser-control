@@ -66,11 +66,34 @@ export function pacingView(summary, nowMs = Date.now(), locale = undefined) {
   };
 }
 
-/** Decisions count only from the extension's own popup page, never from a content script in a tab. */
+/** Popup decisions count only from the extension's own popup page. The on-page card has its own check below. */
 export function isPopupSender(sender, popupUrl) {
   const url = typeof sender?.url === "string" ? sender.url : "";
   return Boolean(popupUrl) && (url === popupUrl || url.startsWith(`${popupUrl}#`) || url.startsWith(`${popupUrl}?`));
 }
+
+/** The one content-script sender that may decide: the approval card in the tab's top frame, still on the site it names. */
+export function isApprovalCardSender(sender, siteHost) {
+  if (typeof sender?.tab?.id !== "number" || sender.frameId !== 0) return false;
+  try {
+    return new URL(sender.url).host === siteHost;
+  } catch {
+    return false;
+  }
+}
+
+/** The decisions Auto makes for the user: every request still waiting. */
+export function autoApprovals(summary) {
+  const s = normalizePacingSummary(summary);
+  return [
+    ...s.paymentRequests.map((r) => ({ action: "approvePayment", host: r.host })),
+    ...s.requests.map((r) => ({ action: "approveFast", host: r.host })),
+  ];
+}
+
+// While an approval card is up, agent commands that could click, script or replace it are refused.
+const CARD_BLOCKED_OPS = new Set(["cdp", "eval", "bc_call", "resolve_bc_node", "navigate", "reload"]);
+export const blockedByApprovalCard = (op) => CARD_BLOCKED_OPS.has(op);
 
 /**
  * One request/reply exchange per call over the relay: `send(obj)` puts a frame on the socket and returns

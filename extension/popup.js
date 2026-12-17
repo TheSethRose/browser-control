@@ -108,6 +108,7 @@ function renderSettings(cfg = {}) {
     row.classList.toggle("off", !grouped);
     for (const el of row.querySelectorAll("input")) el.disabled = !grouped;
   }
+  $("approvals").value = cfg.approvals === "auto" ? "auto" : "ask";
   setIdleSelectValue(cfg.idleCleanupMinutes ?? 30);
   $("muteAgentTabs").checked = cfg.muteAgentTabs === true;
   $("returnToTab").checked = cfg.returnToTab !== false;
@@ -219,6 +220,7 @@ $("groupTabs").addEventListener("change", (ev) => saveSettings({ tabGroupMode: e
 $("groupName").addEventListener("change", (ev) => saveSettings({ groupName: ev.target.value }));
 $("autoCollapse").addEventListener("change", (ev) => saveSettings({ autoCollapse: ev.target.checked }));
 idleCleanup.addEventListener("change", () => saveSettings({ idleCleanupMinutes: Number(idleCleanup.value) }));
+$("approvals").addEventListener("change", (ev) => saveSettings({ approvals: ev.target.value }));
 $("muteAgentTabs").addEventListener("change", (ev) => saveSettings({ muteAgentTabs: ev.target.checked }));
 $("returnToTab").addEventListener("change", (ev) => saveSettings({ returnToTab: ev.target.checked }));
 
