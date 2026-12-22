@@ -459,6 +459,55 @@ describe("daemon page helpers", () => {
     expect(text(snapped)).toContain('- button "Save" [e1]');
   });
 
+  test("nav pre-probes unsaved work on extension tabs before dispatch, and pre-arms leave", async () => {
+    const guarded = {
+      probed: true,
+      guarded: true,
+      reasons: ["unsaved-form-fields"],
+      dirtyCount: 1,
+      handlerPresent: true,
+      editablePresent: false,
+      href: "https://app.test/form",
+    };
+    const extOps: string[] = [];
+    const extensionRequest = async (op: string, _params: Record<string, unknown> = {}) => {
+      extOps.push(op);
+      if (op === "probe_unsaved") return { probe: guarded, agentOwned: true };
+      return { ok: true };
+    };
+    const { calls, invoke } = makeFakeInvoker({});
+    const handle = createPageHelperHandler(invoke, undefined, undefined, { extensionRequest });
+
+    const refused = await handle("nav", { url: "https://app.test/next" }, "extension:42");
+    expect(refused.ok).toBe(false);
+    expect(text(refused)).toContain("UNSAVED_WORK");
+    expect(calls.filter((c) => c.op === "navigate")).toHaveLength(0);
+
+    extOps.length = 0;
+    const left = await handle("nav", { url: "https://app.test/next", leave: true }, "extension:42");
+    expect(left.ok).toBe(true);
+    expect(extOps).toEqual(["probe_unsaved", "arm_leave", "disarm_leave"]);
+    const navCall = calls.find((c) => c.op === "navigate")!;
+    expect(navCall.input["probed"]).toBe(true);
+    expect(navCall.input["preArmed"]).toBe(true);
+    expect(navCall.input["leave"]).toBe(true);
+  });
+
+  test("nav falls back to the backend probe when the pre-probe could not probe", async () => {
+    const extensionRequest = async (op: string) => {
+      if (op === "probe_unsaved") {
+        return { probe: { probed: false, guarded: false, reasons: [], dirtyCount: 0, handlerPresent: false, editablePresent: false, href: "" }, agentOwned: false };
+      }
+      return { ok: true };
+    };
+    const { calls, invoke } = makeFakeInvoker({});
+    const handle = createPageHelperHandler(invoke, undefined, undefined, { extensionRequest });
+    const res = await handle("nav", { url: "https://app.test/next" }, "extension:42");
+    expect(res.ok).toBe(true);
+    const navCall = calls.find((c) => c.op === "navigate")!;
+    expect(navCall.input["probed"]).toBeUndefined();
+  });
+
 });
 
 describe("tab matching, build hash, and accessibility formatting", () => {

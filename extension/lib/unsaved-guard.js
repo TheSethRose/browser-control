@@ -23,7 +23,12 @@ export function probeUnsavedInPage() {
     if (type === "checkbox" || type === "radio") {
       dirty = el.checked !== el.defaultChecked;
     } else if (el.tagName === "SELECT") {
-      dirty = [...el.options].some((o) => o.selected !== o.defaultSelected);
+      // A select with no explicit selected attribute defaults to its first option
+      // (selectedness), while every option's defaultSelected stays false. Compare
+      // indices against that implicit default, or every such select reads dirty.
+      const opts = [...el.options];
+      const defaultIndex = Math.max(0, opts.findIndex((o) => o.defaultSelected));
+      dirty = el.selectedIndex !== defaultIndex;
     } else {
       dirty = el.value !== el.defaultValue;
     }
@@ -36,7 +41,13 @@ export function probeUnsavedInPage() {
       break;
     }
   }
-  return { probed: true, dirtyCount, editablePresent };
+  let href = "";
+  try {
+    href = location.href;
+  } catch {
+    /* no location in this world */
+  }
+  return { probed: true, dirtyCount, editablePresent, href };
 }
 
 /** Runs in the page main world. Self-contained like probeUnsavedInPage. */
@@ -48,7 +59,7 @@ export function probeBeforeUnloadHandlerInPage() {
   }
 }
 
-const UNPROBED = { probed: false, guarded: false, reasons: [], dirtyCount: 0, handlerPresent: false, editablePresent: false };
+const UNPROBED = { probed: false, guarded: false, reasons: [], dirtyCount: 0, handlerPresent: false, editablePresent: false, href: "" };
 
 /** The one guarded rule, shared with src/unsaved.ts. Handler presence alone never guards. */
 export function guardedReasons(dirtyCount, editablePresent, handlerPresent) {
@@ -110,7 +121,10 @@ export async function probeUnsaved(chromeApi = globalThis.chrome, tabId, hub = n
     } catch {
       /* handler check is best-effort once the form probe succeeded */
     }
-    if (!handlerPresent && hub) {
+    // Listener enumeration attaches the debugger, so it runs only when its answer
+    // can change the outcome: handler presence matters only alongside editor
+    // content. On ordinary form pages the probe stays attach-free and fast.
+    if (!handlerPresent && hub && editablePresent) {
       handlerPresent = await enumerateBeforeUnloadListener(hub, tabId);
     }
     const reasons = guardedReasons(dirtyCount, editablePresent, handlerPresent);
@@ -121,6 +135,7 @@ export async function probeUnsaved(chromeApi = globalThis.chrome, tabId, hub = n
       dirtyCount,
       handlerPresent,
       editablePresent,
+      href: typeof result.href === "string" ? result.href : "",
     };
   } catch {
     return { ...UNPROBED };

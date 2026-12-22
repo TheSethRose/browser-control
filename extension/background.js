@@ -23,7 +23,7 @@ import { DEFAULT_SETTINGS, SETTINGS_KEYS, normalizeSettings } from "./lib/settin
 import { closeFault, firstAgentTab, statusNotice } from "./lib/status-notice.js";
 import { createTabBusy } from "./lib/tab-busy.js";
 import { createTabCleanup } from "./lib/tab-cleanup.js";
-import { armLeaveDialogs, assertMayLeaveUnsaved } from "./lib/unsaved-guard.js";
+import { armLeaveDialogs, assertMayLeaveUnsaved, probeUnsaved } from "./lib/unsaved-guard.js";
 import { createWindowGroups, normalizeNavigateUrl } from "./lib/window-groups.js";
 
 const DEFAULT_PORT = 49222;
@@ -52,6 +52,7 @@ let configLoaded = false;
 const lentTabs = new Set();
 const agentTabs = new Set();
 const handoffTabs = new Map(); // tabId -> { handoffId, message, origin, notifId }
+const preArmedLeave = new Map(); // tabId -> unsubscribe, armed by the daemon before its pacing stamp
 const tabBusy = createTabBusy();
 const connections = new Map(); // port -> { port, ws, state, extNonce, instanceId, keepaliveTimer, touchedTabs }
 
@@ -1503,7 +1504,9 @@ export async function navigateTab(tabId, rawUrl, until, timeoutMs, opts = {}) {
     // does not unload, so it skips the probe.
     const hashOnlyChange =
       Boolean(existing?.url) && existing.url !== url && stripHash(existing.url) === stripHash(url);
-    if (existing && !hashOnlyChange) {
+    // The daemon may already have probed before its pacing stamp (probe_unsaved op);
+    // opts.probed skips the duplicate probe here. Direct navigate calls still probe.
+    if (existing && !hashOnlyChange && opts.probed !== true) {
       await assertMayLeaveUnsaved(chrome, {
         tabId,
         leave: opts.leave === true,
@@ -1592,7 +1595,13 @@ export async function navigateTab(tabId, rawUrl, until, timeoutMs, opts = {}) {
       // the freshness check so assertReusable still judges in the same tick as
       // the update below.
       if (opts.leave === true) {
-        releaseLeave = await armLeaveDialogs(debuggerHub, tid);
+        if (opts.preArmed === true && preArmedLeave.has(tid)) {
+          const armed = preArmedLeave.get(tid);
+          preArmedLeave.delete(tid);
+          releaseLeave = () => armed();
+        } else {
+          releaseLeave = await armLeaveDialogs(debuggerHub, tid);
+        }
         // Ownership can change between the probe and the update (the user claims
         // the tab while the debugger arms): re-check at action time.
         if (!agentTabs.has(tid)) {
@@ -1728,6 +1737,33 @@ async function handleRequest(msg) {
     case "handoff_expire": {
       // Timeout/abort ending, not a completion: clear by id with no tab restore.
       return { ok: true, tabId, expired: expireHandoff(tabId, params.handoffId) };
+    }
+
+    case "probe_unsaved": {
+      assertTabAllowed(tabId);
+      const probe = await probeUnsaved(chrome, tabId, debuggerHub);
+      return { probe, agentOwned: agentTabs.has(tabId) };
+    }
+
+    case "arm_leave": {
+      assertTabAllowed(tabId);
+      if (!agentTabs.has(tabId)) {
+        throw new Error(`REFUSED: tab ${tabId} was not opened by Browser Control; refusing to arm a leave on it.`);
+      }
+      if (!preArmedLeave.has(tabId)) {
+        preArmedLeave.set(tabId, await armLeaveDialogs(debuggerHub, tabId));
+      }
+      return { ok: true };
+    }
+
+    case "disarm_leave": {
+      const release = preArmedLeave.get(tabId);
+      if (release) {
+        preArmedLeave.delete(tabId);
+        release();
+        await debuggerHub.detachTab(tabId).catch(() => {});
+      }
+      return { ok: true };
     }
 
     case "navigate": {

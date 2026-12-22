@@ -8,7 +8,7 @@ import { parseUnsavedProbe, probeHref, unsavedRefusal, withHandlerPresent } from
 
 const guardedProbe = { probed: true, guarded: true, reasons: ["unsaved-form-fields"], dirtyCount: 2, handlerPresent: false, editablePresent: false };
 const cleanProbe = { probed: true, guarded: false, reasons: [], dirtyCount: 0, handlerPresent: false, editablePresent: false };
-const unprobed = { probed: false, guarded: false, reasons: [], dirtyCount: 0, handlerPresent: false, editablePresent: false };
+const unprobed = { probed: false, guarded: false, reasons: [], dirtyCount: 0, handlerPresent: false, editablePresent: false, href: "" };
 
 describe("unsavedDecision (extension ownership rules)", () => {
   test("guarded agent tab without leave stops with UNSAVED_WORK naming --leave", () => {
@@ -139,6 +139,32 @@ describe("assertMayLeaveUnsaved", () => {
     expect(probe.guarded).toBe(true);
     expect(probe.reasons).toEqual(["unsaved-editor-content"]);
   });
+
+  test("without editor content the probe never enumerates through the debugger (no attach cost)", async () => {
+    const chrome = {
+      scripting: {
+        executeScript: async (details: { func?: unknown }) => {
+          const name = typeof details.func === "function" ? (details.func as { name: string }).name : "";
+          if (name === "probeBeforeUnloadHandlerInPage") return [{ result: false }];
+          return [{ result: { probed: true, dirtyCount: 0, editablePresent: false } }];
+        },
+      },
+    };
+    let hubCalls = 0;
+    const hub = {
+      ensureAttached: async () => {
+        hubCalls++;
+        return {};
+      },
+      sendCommand: async () => {
+        hubCalls++;
+        return {};
+      },
+    };
+    const probe = await probeUnsaved(chrome, 7, hub);
+    expect(probe.guarded).toBe(false);
+    expect(hubCalls).toBe(0);
+  });
 });
 
 describe("probeUnsavedInPage", () => {
@@ -164,7 +190,7 @@ describe("probeUnsavedInPage", () => {
       { tagName: "TEXTAREA", type: "textarea", value: "same", defaultValue: "same" },
     ]);
     const r = probeUnsavedInPage();
-    expect(r).toEqual({ probed: true, dirtyCount: 1, editablePresent: false });
+    expect(r).toEqual({ probed: true, dirtyCount: 1, editablePresent: false, href: "" });
   });
 
   test("flags dirty checkbox, radio group, and select by defaults", () => {
@@ -186,11 +212,40 @@ describe("probeUnsavedInPage", () => {
     expect(r.editablePresent).toBe(false);
   });
 
+  test("a select with no explicit selected attribute defaults to its first option, not dirty", () => {
+    // Regression: every option has defaultSelected=false, so comparing per-option
+    // selected vs defaultSelected marked every plain select dirty on every load.
+    installDom([
+      {
+        tagName: "SELECT",
+        type: "select-one",
+        selectedIndex: 0,
+        options: [
+          { selected: true, defaultSelected: false },
+          { selected: false, defaultSelected: false },
+        ],
+      },
+    ]);
+    expect(probeUnsavedInPage().dirtyCount).toBe(0);
+    installDom([
+      {
+        tagName: "SELECT",
+        type: "select-one",
+        selectedIndex: 1,
+        options: [
+          { selected: false, defaultSelected: false },
+          { selected: true, defaultSelected: false },
+        ],
+      },
+    ]);
+    expect(probeUnsavedInPage().dirtyCount).toBe(1);
+  });
+
   test("reports non-empty contenteditable content, and passes a clean page", () => {
     installDom([], [{ textContent: "  draft text " }]);
-    expect(probeUnsavedInPage()).toEqual({ probed: true, dirtyCount: 0, editablePresent: true });
+    expect(probeUnsavedInPage()).toEqual({ probed: true, dirtyCount: 0, editablePresent: true, href: "" });
     installDom([{ tagName: "INPUT", type: "text", value: "a", defaultValue: "a" }], [{ textContent: "   " }]);
-    expect(probeUnsavedInPage()).toEqual({ probed: true, dirtyCount: 0, editablePresent: false });
+    expect(probeUnsavedInPage()).toEqual({ probed: true, dirtyCount: 0, editablePresent: false, href: "" });
   });
 
   test("handler property probe reads window.onbeforeunload in its own world", () => {

@@ -165,7 +165,10 @@ async function probeUnsavedOnCdp(
     .catch(() => undefined)) as { result?: { value?: unknown } } | undefined;
   const value = probeEval?.result?.value;
   const base = parseUnsavedProbe(value);
-  if (!base.probed || base.handlerPresent) return { probe: base, value };
+  // Enumeration costs a debugger round-trip and can only change the outcome when
+  // editor content is present (handler presence alone never guards), so skip it
+  // on ordinary pages to keep the common probe to one evaluate.
+  if (!base.probed || base.handlerPresent || !base.editablePresent) return { probe: base, value };
   try {
     await conn.call("DOMDebugger.enable", {}, { targetId });
     const winEval = (await conn.call(

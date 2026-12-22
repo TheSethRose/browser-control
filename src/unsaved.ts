@@ -19,6 +19,7 @@ export type UnsavedProbe = {
   readonly dirtyCount: number;
   readonly handlerPresent: boolean;
   readonly editablePresent: boolean;
+  readonly href?: string;
 };
 
 export const UNPROBED: UnsavedProbe = {
@@ -28,10 +29,11 @@ export const UNPROBED: UnsavedProbe = {
   dirtyCount: 0,
   handlerPresent: false,
   editablePresent: false,
+  href: "",
 };
 
 /** Self-contained page probe. Returns a JSON string so CDP and extension callers share the shape. */
-export const UNSAVED_PROBE_EXPRESSION = `(()=>{let dirtyCount=0;const els=document.querySelectorAll("input,textarea,select");for(const el of els){const type=String(el.type||"").toLowerCase();if(type==="hidden"||type==="submit"||type==="button"||type==="reset"||type==="file"||type==="image")continue;let dirty=false;if(type==="checkbox"||type==="radio"){dirty=el.checked!==el.defaultChecked;}else if(el.tagName==="SELECT"){dirty=[...el.options].some((o)=>o.selected!==o.defaultSelected);}else{dirty=el.value!==el.defaultValue;}if(dirty)dirtyCount++;}let editablePresent=false;for(const el of document.querySelectorAll('[contenteditable=""],[contenteditable="true"]')){if(String(el.textContent||"").trim()!==""){editablePresent=true;break;}}let handlerPresent=false;try{handlerPresent=typeof window.onbeforeunload==="function";}catch(e){}return JSON.stringify({probed:true,dirtyCount,editablePresent,handlerPresent,href:location.href});})()`;
+export const UNSAVED_PROBE_EXPRESSION = `(()=>{let dirtyCount=0;const els=document.querySelectorAll("input,textarea,select");for(const el of els){const type=String(el.type||"").toLowerCase();if(type==="hidden"||type==="submit"||type==="button"||type==="reset"||type==="file"||type==="image")continue;let dirty=false;if(type==="checkbox"||type==="radio"){dirty=el.checked!==el.defaultChecked;}else if(el.tagName==="SELECT"){const opts=[...el.options];const di=Math.max(0,opts.findIndex((o)=>o.defaultSelected));dirty=el.selectedIndex!==di;}else{dirty=el.value!==el.defaultValue;}if(dirty)dirtyCount++;}let editablePresent=false;for(const el of document.querySelectorAll('[contenteditable=""],[contenteditable="true"]')){if(String(el.textContent||"").trim()!==""){editablePresent=true;break;}}let handlerPresent=false;try{handlerPresent=typeof window.onbeforeunload==="function";}catch(e){}return JSON.stringify({probed:true,dirtyCount,editablePresent,handlerPresent,href:location.href});})()`;
 
 /** The one guarded rule, shared by both backends: dirty forms, or editor content under a handler. */
 export function guardedFromParts(dirtyCount: number, editablePresent: boolean, handlerPresent: boolean): string[] {
@@ -69,6 +71,7 @@ export function parseUnsavedProbe(value: unknown): UnsavedProbe {
       dirtyCount,
       handlerPresent,
       editablePresent,
+      href: typeof (parsed as { href?: unknown }).href === "string" ? ((parsed as { href?: unknown }).href as string) : "",
     };
   } catch {
     return UNPROBED;

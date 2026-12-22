@@ -36,6 +36,7 @@ import {
   type ChallengeProbe,
 } from "./challenges";
 import { inspectIssues, inspectPerf, inspectStyles } from "./devtools";
+import { unsavedRefusal, type UnsavedProbe } from "./unsaved";
 import {
   buildFlow,
   fillFlowUrl,
@@ -3818,6 +3819,43 @@ export function createPageHelperHandler(
         // A session nav picks its tab inside the backend, so the session keys its own pagination clock;
         // a forced new tab has no previous page to paginate from.
         const paceKey = navTarget === undefined && sessionKey ? `session:${sessionKey}` : navTarget;
+        // Unsaved-work probe and leave arming run before the pacing clock starts:
+        // they are navigation setup, not dispatch, so their latency must not eat
+        // the measured dwell or pagination gaps. The backend skips its own probe
+        // when probed:true arrives; direct navigate calls still probe there.
+        let probedByRunner = false;
+        let preArmed = false;
+        let extRequestNav: ExtensionRequestFn | undefined;
+        if (!forceNewTab && input["newWindow"] !== true && navTarget && extensionTabOf(navTarget) !== undefined) {
+          extRequestNav =
+            options.extensionRequest ??
+            ((globalThis as Record<symbol, unknown>)[EXTENSION_REQUEST_SYMBOL] as ExtensionRequestFn | undefined);
+          if (extRequestNav) {
+            const pre = (await extRequestNav("probe_unsaved", { targetId: navTarget }).catch(() => undefined)) as
+              | { probe?: UnsavedProbe; agentOwned?: unknown }
+              | undefined;
+            const preProbe = pre?.probe;
+            if (preProbe && typeof preProbe === "object" && preProbe.probed === true) {
+              probedByRunner = true;
+              const stripHashNav = (u: string) => u.split("#")[0];
+              const href = typeof preProbe.href === "string" ? preProbe.href : "";
+              const hashOnly = href !== "" && href !== url && stripHashNav(href) === stripHashNav(url);
+              if (!hashOnly) {
+                const leaveNav = input["leave"] === true;
+                const refusal = unsavedRefusal(preProbe, "navigate away from", leaveNav, pre?.agentOwned === true);
+                if (refusal) return failure("EXECUTION_FAILED", refusal);
+                if (leaveNav && pre?.agentOwned === true && (preProbe.handlerPresent || preProbe.guarded)) {
+                  try {
+                    await extRequestNav("arm_leave", { targetId: navTarget });
+                    preArmed = true;
+                  } catch (err) {
+                    return failure("EXECUTION_FAILED", (err as Error).message);
+                  }
+                }
+              }
+            }
+          }
+        }
         // Every nav start is spaced daemon-wide first, a forced new tab included.
         await paceNavStart(paced);
         // Pagination belongs to nav, so the minimum gap lands between the two navigations.
@@ -3839,10 +3877,17 @@ export function createPageHelperHandler(
           ...(navTarget ? { targetId: navTarget } : {}),
           ...(input["newWindow"] === true ? { newWindow: true } : {}),
           ...(input["leave"] === true ? { leave: true } : {}),
+          ...(probedByRunner ? { probed: true } : {}),
+          ...(preArmed ? { preArmed: true } : {}),
           ...(input["keepOpen"] === true ? { keepOpen: true } : {}),
           ...(forceNewTab ? { newTab: true } : {}),
           ...(sessionKey ? { sessionKey } : {}),
         }));
+        // The backend disarms a consumed pre-arm itself; this covers error paths
+        // that never reached it. No-op when already disarmed.
+        if (preArmed && extRequestNav && navTarget) {
+          await extRequestNav("disarm_leave", { targetId: navTarget }).catch(() => undefined);
+        }
         if (!nav.ok) return nav;
         const data = nav.data as Json;
         const tab = typeof data["targetId"] === "string" ? (data["targetId"] as string) : targetId;
