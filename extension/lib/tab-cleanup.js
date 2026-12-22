@@ -157,6 +157,7 @@ export function createTabCleanup({
   lentTabs,
   getSettings = () => ({ idleCleanupMinutes: 30, muteAgentTabs: false }),
   isTabInHandoff = () => false,
+  isTabBusy = () => false,
   beforeUngroup,
   afterUngroup,
   onCloseTab,
@@ -202,10 +203,12 @@ export function createTabCleanup({
   function writeRecordsNow() {
     const storage = chromeApi?.storage?.local;
     if (!storage || typeof storage.set !== "function") return Promise.resolve();
-    const payload = [...agentTabRecords.values()]
-      .filter((rec) => !agentTabs || agentTabs.has(rec.tabId))
-      .map((rec) => ({ ...rec }));
+    // Build the payload when the queued write executes, not when it is queued, so a
+    // takeover/purge that lands in between always wins over an earlier queued snapshot.
     return enqueuePersist(async () => {
+      const payload = [...agentTabRecords.values()]
+        .filter((rec) => !agentTabs || agentTabs.has(rec.tabId))
+        .map((rec) => ({ ...rec }));
       try {
         await storage.set({ [AGENT_TAB_RECORDS_STORAGE_KEY]: payload });
       } catch {
@@ -236,6 +239,9 @@ export function createTabCleanup({
     const tab = trusted ? snapshot : await chromeApi.tabs?.get?.(tabId).catch(() => null);
     const fp = fingerprintOf(tab);
     if (!fp || fp.tabId !== tabId || tab.pinned === true) return false;
+    // Re-check after the fetch: a takeover (claim) or purge that landed while we waited wins.
+    if (agentTabs && !agentTabs.has(tabId)) return false;
+    if (purgedBeforeRestore.has(tabId)) return false;
     const rec = { ...fp, keepOpen: keepOpenTabs.has(tabId) };
     const existing = agentTabRecords.get(tabId);
     if (existing && sameFingerprint(existing, fp) && existing.keepOpen === rec.keepOpen) return false;
@@ -275,27 +281,66 @@ export function createTabCleanup({
         const id = Number(raw);
         if (Number.isInteger(id) && !purgedBeforeRestore.has(id)) sessionAgentIds.add(id);
       }
-      // Candidates come from session storage (survives a worker restart) and from the durable
-      // records (survive an extension reload). Session candidates without a record are trusted
-      // as before: session storage only exists within one browser session with no reload since
-      // the persist, so it cannot carry a recycled id. Record candidates must validate against
-      // the live tab; anything that does not match exactly is dropped, never adopted.
+      // Same-run session state (survives a worker restart, wiped by an extension reload and by
+      // a browser restart) is authoritative when present: live same-session ownership wins over
+      // durable records, so a record for a tab the session does not list is a stale leftover and
+      // is dropped, never resurrected. Only when no session state survives (post-reload or
+      // post-browser-restart) do durable records decide, and then fail-closed: the live tab,
+      // its window and its group must still exist in this browser run and match exactly.
+      const sessionPresent = TAB_STATE_STORAGE_KEYS.some((k) => k in stored);
       let recordsDirty = recordById.size !== storedRecords.length;
-      const candidates = new Set([...sessionAgentIds, ...recordById.keys()]);
-      for (const id of candidates) {
-        const rec = recordById.get(id);
-        if (!rec) {
-          agentTabs?.add(id);
-          continue;
-        }
-        const live = await chromeApi.tabs?.get?.(id).catch(() => null);
+      const liveCache = new Map();
+      const liveTab = async (id) => {
+        if (!liveCache.has(id)) liveCache.set(id, await chromeApi.tabs?.get?.(id).catch(() => null));
+        return liveCache.get(id);
+      };
+      const recordValidates = async (rec) => {
+        const live = await liveTab(rec.tabId);
         const fp = fingerprintOf(live);
-        if (!fp || live.pinned === true || !sameFingerprint(rec, fp)) {
-          recordsDirty = true;
-          continue;
+        if (!fp || live.pinned === true || !sameFingerprint(rec, fp)) return false;
+        // Current-run proof: window (and group, when grouped and the API exists) must be live now.
+        if (typeof chromeApi.windows?.get !== "function") return false;
+        if ((await chromeApi.windows.get(rec.windowId).catch(() => null)) === null) return false;
+        if (rec.groupId !== TAB_GROUP_ID_NONE && typeof chromeApi.tabGroups?.get === "function") {
+          const group = await chromeApi.tabGroups.get(rec.groupId).catch(() => null);
+          if (!group || group.windowId !== rec.windowId) return false;
         }
-        agentTabs?.add(id);
-        agentTabRecords.set(id, rec);
+        return true;
+      };
+      if (sessionPresent) {
+        for (const id of recordById.keys()) {
+          if (!sessionAgentIds.has(id)) recordsDirty = true;
+        }
+        for (const id of sessionAgentIds) {
+          if (purgedBeforeRestore.has(id)) continue;
+          const live = await liveTab(id);
+          if (live?.pinned === true) {
+            if (recordById.has(id)) recordsDirty = true; // user pinned = claimed; record dies with it
+            continue;
+          }
+          // Session wins even when the live tab is momentarily gone (startup tab replacement
+          // still needs this id so onReplaced can transfer ownership to the added tab).
+          agentTabs?.add(id);
+          const rec = recordById.get(id);
+          if (rec) {
+            if ((await recordValidates(rec)) && !purgedBeforeRestore.has(id)) agentTabRecords.set(id, rec);
+            else recordsDirty = true;
+          }
+        }
+      } else {
+        for (const id of recordById.keys()) {
+          if (purgedBeforeRestore.has(id)) {
+            recordsDirty = true;
+            continue;
+          }
+          const rec = recordById.get(id);
+          if (!(await recordValidates(rec)) || purgedBeforeRestore.has(id)) {
+            recordsDirty = true;
+            continue;
+          }
+          agentTabs?.add(id);
+          agentTabRecords.set(id, rec);
+        }
       }
       for (const raw of stored.keepOpenTabs || []) {
         const id = Number(raw);
@@ -448,6 +493,7 @@ export function createTabCleanup({
       lastUsedAt,
       idleCleanupMinutes: settings.idleCleanupMinutes,
       isTabInHandoff,
+      isTabBusy,
       closeTab: closeOne,
       now,
     });

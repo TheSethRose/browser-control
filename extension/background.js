@@ -360,7 +360,9 @@ const windowGroups = createWindowGroups({
   onAdoptPopup: async ({ openerTabId, tabId }) => {
     agentTabs.add(tabId);
     tabCleanup.touchTab(tabId);
-    tabCleanup.syncAgentTabFingerprint(tabId).catch(() => {});
+    // No durable fingerprint sync here: adoption grants session ownership above, and the
+    // durable record follows through the tabs.onUpdated sync once adoption/grouping updates
+    // land, mirroring the session grant instead of conferring it from the callback itself.
     await saveTabSets().catch(() => {});
     await tabCleanup.protect(tabId);
     for (const conn of connections.values()) {
@@ -389,6 +391,7 @@ const tabCleanup = createTabCleanup({
   lentTabs,
   getSettings: () => settings,
   isTabInHandoff: (tabId) => handoffTabs.has(tabId),
+  isTabBusy: (tabId) => tabBusy.isBusy(tabId),
   beforeUngroup: (tabId) => windowGroups.beginInternalGroupOp(tabId),
   afterUngroup: (tabId) => windowGroups.endInternalGroupOp(tabId),
   onCloseTab: (tabId, opts) => closeTabInternal(tabId, opts),

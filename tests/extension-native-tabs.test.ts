@@ -270,6 +270,12 @@ function makeFakeChrome({
       },
     },
     tabGroups: {
+      async get(groupId: number) {
+        record("tabGroups.get", groupId);
+        const g = groupMap.get(groupId);
+        if (!g) throw new Error(`No group ${groupId}`);
+        return { ...g };
+      },
       async query(q: { windowId?: number } = {}) {
         return [...groupMap.values()]
           .filter((g) => (q.windowId === undefined ? true : g.windowId === q.windowId))
@@ -1100,6 +1106,7 @@ describe("tab-cleanup", () => {
   test("durable fingerprint record survives a session wipe (extension reload) when the live tab matches", async () => {
     const fake = makeFakeChrome({
       windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      groups: [{ id: 77, windowId: 1, title: "Agents \u00b7 1", color: "blue" }],
       tabs: [
         { id: 10, windowId: 1, url: "https://agent.test/page", title: "Agent Page", active: false, groupId: 77 },
         { id: 11, windowId: 1, url: "https://agent.test/page", title: "Agent Page", active: false, groupId: -1 },
@@ -1127,6 +1134,7 @@ describe("tab-cleanup", () => {
   test("fingerprint refresh follows navigation, so reload validates against the current page", async () => {
     const fake = makeFakeChrome({
       windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      groups: [{ id: 77, windowId: 1, title: "Agents \u00b7 1", color: "blue" }],
       tabs: [{ id: 10, windowId: 1, url: "https://agent.test/start", title: "Start", active: false, groupId: 77 }],
     });
     const agentTabs1 = new Set([10]);
@@ -1200,6 +1208,170 @@ describe("tab-cleanup", () => {
     await cleanup.persistState();
     expect(fake.localStore.get(AGENT_TAB_RECORDS_STORAGE_KEY)).toEqual([]);
     expect(cleanup.agentTabRecords.size).toBe(0);
+  });
+
+  test("finding 1: record-only restore fails closed when its window or group is gone in this run", async () => {
+    const cases: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+      // [name, record overrides, live tab overrides]
+      ["window gone", { windowId: 99, groupId: -1 }, { windowId: 99, groupId: -1 }],
+      ["group gone", { windowId: 1, groupId: 77 }, { windowId: 1, groupId: 77 }],
+    ];
+    for (const [name, recPatch, tabPatch] of cases) {
+      const fake = makeFakeChrome({
+        windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+        tabs: [{ id: 10, windowId: 1, url: "https://agent.test/", title: "Agent", active: false, groupId: -1, ...tabPatch }],
+      });
+      fake.localStore.set(AGENT_TAB_RECORDS_STORAGE_KEY, [
+        { tabId: 10, url: "https://agent.test/", title: "Agent", windowId: 1, groupId: -1, keepOpen: false, ...recPatch },
+      ]);
+      const agentTabs = new Set<number>();
+      const cleanup = createTabCleanup({ chrome: fake.chrome, agentTabs, lentTabs: new Set() });
+      await cleanup.stateReady;
+      expect([name, agentTabs.has(10)]).toEqual([name, false]);
+      expect(fake.localStore.get(AGENT_TAB_RECORDS_STORAGE_KEY)).toEqual([]);
+    }
+  });
+
+  test("finding 2: same-run session state wins over a stale durable record", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      groups: [{ id: 77, windowId: 1, title: "Agents \u00b7 1", color: "blue" }],
+      tabs: [
+        { id: 10, windowId: 1, url: "https://agent.test/a", title: "A", active: false, groupId: 77 },
+        { id: 11, windowId: 1, url: "https://agent.test/b", title: "B", active: false, groupId: 77 },
+      ],
+    });
+    fake.sessionStore.set("agentTabs", [10]);
+    fake.localStore.set(AGENT_TAB_RECORDS_STORAGE_KEY, [
+      { tabId: 11, url: "https://agent.test/b", title: "B", windowId: 1, groupId: 77, keepOpen: false },
+    ]);
+    const agentTabs = new Set<number>();
+    const cleanup = createTabCleanup({ chrome: fake.chrome, agentTabs, lentTabs: new Set() });
+    await cleanup.stateReady;
+    expect(agentTabs.has(10)).toBe(true);
+    // Record-only tab 11 must not be resurrected over live session state.
+    expect(agentTabs.has(11)).toBe(false);
+    expect(fake.localStore.get(AGENT_TAB_RECORDS_STORAGE_KEY)).toEqual([]);
+  });
+
+  test("finding 2: session ownership survives a gone live tab so startup replacement can transfer it", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [{ id: 12, windowId: 1, url: "https://agent.test/a", title: "A", active: false, groupId: -1 }],
+    });
+    fake.sessionStore.set("agentTabs", [10]);
+    fake.localStore.set(AGENT_TAB_RECORDS_STORAGE_KEY, [
+      { tabId: 10, url: "https://agent.test/a", title: "A", windowId: 1, groupId: -1, keepOpen: false },
+    ]);
+    const agentTabs = new Set<number>();
+    const cleanup = createTabCleanup({ chrome: fake.chrome, agentTabs, lentTabs: new Set() });
+    await cleanup.stateReady;
+    // Tab 10 is gone (replaced by 12): session still lists it, so the onReplaced transfer can fire.
+    expect(agentTabs.has(10)).toBe(true);
+    expect(agentTabs.has(12)).toBe(false);
+    expect(fake.localStore.get(AGENT_TAB_RECORDS_STORAGE_KEY)).toEqual([]);
+  });
+
+  test("finding 3: purge before restore completes is never undone by the restore lookup", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [{ id: 10, windowId: 1, url: "https://agent.test/", title: "Agent", active: false, groupId: -1 }],
+    });
+    fake.localStore.set(AGENT_TAB_RECORDS_STORAGE_KEY, [
+      { tabId: 10, url: "https://agent.test/", title: "Agent", windowId: 1, groupId: -1, keepOpen: false },
+    ]);
+    const agentTabs = new Set<number>();
+    const cleanup = createTabCleanup({ chrome: fake.chrome, agentTabs, lentTabs: new Set() });
+    cleanup.purge(10); // lands while restoreState is still awaiting storage
+    await cleanup.stateReady;
+    expect(agentTabs.has(10)).toBe(false);
+    expect(fake.localStore.get(AGENT_TAB_RECORDS_STORAGE_KEY)).toEqual([]);
+  });
+
+  test("finding 3: fingerprint sync after a user-claim release does not resurrect the record", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [{ id: 10, windowId: 1, url: "https://agent.test/", title: "Agent", active: false, groupId: -1 }],
+    });
+    const agentTabs = new Set([10]);
+    const cleanup = createTabCleanup({ chrome: fake.chrome, agentTabs, lentTabs: new Set() });
+    await cleanup.stateReady;
+    await cleanup.syncAgentTabFingerprint(10);
+    await cleanup.persistState();
+    expect(cleanup.agentTabRecords.has(10)).toBe(true);
+    agentTabs.delete(10); // user claim, as background onUserClaimTab does first
+    await cleanup.release(10);
+    expect(await cleanup.syncAgentTabFingerprint(10, { ...fake.tabMap.get(10)! })).toBe(false);
+    await cleanup.persistState();
+    expect(cleanup.agentTabRecords.has(10)).toBe(false);
+    expect(fake.localStore.get(AGENT_TAB_RECORDS_STORAGE_KEY)).toEqual([]);
+  });
+
+  test("finding 4: popup adoption alone grants no durable record; the owned-tab update sync does", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [
+        { id: 1, windowId: 1, url: "https://user.test", active: true, index: 0, groupId: -1 },
+        { id: 2, windowId: 1, url: "https://agent.test", active: false, index: 1, groupId: 10 },
+        { id: 3, windowId: 1, url: "https://popup.test", active: true, index: 2, groupId: -1 },
+      ],
+      groups: [{ id: 10, windowId: 1, title: "Agents \u00b7 1", color: "blue", collapsed: true }],
+    });
+    fake.sessionStore.set(AGENT_GROUPS_STORAGE_KEY, [10]);
+    const agentTabs = new Set([2]);
+    const cleanup = createTabCleanup({ chrome: fake.chrome, agentTabs, lentTabs: new Set() });
+    await cleanup.stateReady;
+    const wg = createWindowGroups({
+      chrome: fake.chrome,
+      getSettings: () => ({ tabGroupMode: "shared", autoCollapse: true }),
+      isAgentTab: (id: number) => agentTabs.has(id),
+      // Mirrors production onAdoptPopup after the fix: session grant only, no durable sync.
+      onAdoptPopup: async ({ tabId }: { tabId: number }) => {
+        agentTabs.add(tabId);
+        cleanup.touchTab(tabId);
+      },
+      onPopupAdoptedEvent: () => {},
+    });
+    await wg.handleTabActivated({ tabId: 1, windowId: 1 });
+    await wg.handleTabActivated({ tabId: 3, windowId: 1 });
+    const handled = await wg.handleCreatedNavigationTarget({ sourceTabId: 2, tabId: 3, url: "https://popup.test" });
+    expect(handled).toBe(true);
+    expect(agentTabs.has(3)).toBe(true); // existing session adoption grant preserved
+    expect(cleanup.agentTabRecords.has(3)).toBe(false); // adoption callback alone confers no durable record
+    // The background tabs.onUpdated sync for an owned tab is what creates it (post-grouping).
+    expect(await cleanup.syncAgentTabFingerprint(3, { ...fake.tabMap.get(3)! })).toBe(true);
+    expect(cleanup.agentTabRecords.get(3)?.groupId).toBe(10);
+  });
+
+  test("finding 5: a busy restored tab is not idle-sweep eligible until genuinely idle", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [{ id: 10, windowId: 1, url: "https://agent.test/", title: "Agent", active: false, groupId: -1 }],
+    });
+    fake.sessionStore.set("agentTabs", [10]);
+    fake.sessionStore.set("agentTabLastUsed", { "10": 0 });
+    let busy = true;
+    const closed: number[] = [];
+    const agentTabs = new Set<number>();
+    const cleanup = createTabCleanup({
+      chrome: fake.chrome,
+      agentTabs,
+      lentTabs: new Set(),
+      getSettings: () => ({ idleCleanupMinutes: 30, muteAgentTabs: false }),
+      isTabBusy: () => busy,
+      onCloseTab: async (tabId: number) => {
+        closed.push(tabId);
+        cleanup.purge(tabId);
+        return { closed: true };
+      },
+    });
+    await cleanup.stateReady;
+    expect(agentTabs.has(10)).toBe(true);
+    expect(await cleanup.runIdleSweep(31 * 60_000)).toEqual([]);
+    expect(closed).toEqual([]);
+    busy = false;
+    expect(await cleanup.runIdleSweep(31 * 60_000)).toEqual([10]);
+    expect(closed).toEqual([10]);
   });
 });
 
