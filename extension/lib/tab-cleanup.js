@@ -2,6 +2,14 @@
 // idle cleanup for agent-opened tabs, and onRemoved/onReplaced purging.
 
 export const TAB_STATE_STORAGE_KEYS = ["lentTabs", "agentTabs", "agentTabLastUsed", "keepOpenTabs"];
+
+// Durable agent-tab ownership records, kept in chrome.storage.local so they survive an
+// extension reload (which wipes storage.session). A record is only trusted again after
+// validation against the live tab: tabId + windowId + groupId + url + title must all match
+// exactly, and the live tab must not be pinned. Tab ids are never reused within a browser
+// session, and across sessions the window/group ids change too, so a recycled id landing on
+// a user tab fails validation instead of being adopted as ours.
+export const AGENT_TAB_RECORDS_STORAGE_KEY = "agentTabRecords";
 const TAB_GROUP_ID_NONE = -1;
 
 let closeQueueTail = Promise.resolve();
@@ -156,6 +164,7 @@ export function createTabCleanup({
 } = {}) {
   const lastUsedAt = new Map();
   const keepOpenTabs = new Set();
+  const agentTabRecords = new Map();
   const purgedBeforeRestore = new Set();
   const keepOpenBeforeRestore = new Map();
   let restored = false;
@@ -167,6 +176,74 @@ export function createTabCleanup({
     return next;
   }
 
+  function fingerprintOf(tab) {
+    if (!tab || typeof tab.id !== "number" || typeof tab.url !== "string" || typeof tab.windowId !== "number") return null;
+    return {
+      tabId: tab.id,
+      url: tab.url,
+      title: typeof tab.title === "string" ? tab.title : "",
+      windowId: tab.windowId,
+      groupId: typeof tab.groupId === "number" ? tab.groupId : TAB_GROUP_ID_NONE,
+    };
+  }
+
+  function sameFingerprint(a, b) {
+    return a.tabId === b.tabId && a.url === b.url && a.title === b.title && a.windowId === b.windowId && a.groupId === b.groupId;
+  }
+
+  function parseStoredRecord(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const tabId = Number(raw.tabId);
+    if (!Number.isInteger(tabId) || typeof raw.url !== "string" || typeof raw.title !== "string") return null;
+    if (typeof raw.windowId !== "number" || typeof raw.groupId !== "number") return null;
+    return { tabId, url: raw.url, title: raw.title, windowId: raw.windowId, groupId: raw.groupId, keepOpen: raw.keepOpen === true };
+  }
+
+  function writeRecordsNow() {
+    const storage = chromeApi?.storage?.local;
+    if (!storage || typeof storage.set !== "function") return Promise.resolve();
+    const payload = [...agentTabRecords.values()]
+      .filter((rec) => !agentTabs || agentTabs.has(rec.tabId))
+      .map((rec) => ({ ...rec }));
+    return enqueuePersist(async () => {
+      try {
+        await storage.set({ [AGENT_TAB_RECORDS_STORAGE_KEY]: payload });
+      } catch {
+        /* ignore storage errors */
+      }
+    });
+  }
+
+  async function persistRecords() {
+    await stateReady;
+    return writeRecordsNow();
+  }
+
+  // Record (or refresh) the live fingerprint of an agent tab we just opened, adopted, or saw
+  // update. While this worker lives, every navigation/group/window change refreshes the
+  // record, so the last persisted fingerprint is the tab's state right before any reload.
+  async function syncAgentTabFingerprint(tabId, snapshot) {
+    if (typeof tabId !== "number") return false;
+    await stateReady;
+    if (agentTabs && !agentTabs.has(tabId)) return false;
+    const trusted =
+      snapshot &&
+      snapshot.id === tabId &&
+      typeof snapshot.url === "string" &&
+      typeof snapshot.title === "string" &&
+      typeof snapshot.windowId === "number" &&
+      typeof snapshot.groupId === "number";
+    const tab = trusted ? snapshot : await chromeApi.tabs?.get?.(tabId).catch(() => null);
+    const fp = fingerprintOf(tab);
+    if (!fp || fp.tabId !== tabId || tab.pinned === true) return false;
+    const rec = { ...fp, keepOpen: keepOpenTabs.has(tabId) };
+    const existing = agentTabRecords.get(tabId);
+    if (existing && sameFingerprint(existing, fp) && existing.keepOpen === rec.keepOpen) return false;
+    agentTabRecords.set(tabId, rec);
+    persistRecords().catch(() => {});
+    return true;
+  }
+
   async function restoreState(now = Date.now()) {
     const storage = chromeApi?.storage?.session;
     if (!storage || typeof storage.get !== "function") {
@@ -175,19 +252,69 @@ export function createTabCleanup({
     }
     try {
       const stored = (await storage.get(TAB_STATE_STORAGE_KEYS)) || {};
+      let storedRecords = [];
+      try {
+        const localStored = (await chromeApi?.storage?.local?.get?.([AGENT_TAB_RECORDS_STORAGE_KEY])) || {};
+        storedRecords = Array.isArray(localStored[AGENT_TAB_RECORDS_STORAGE_KEY]) ? localStored[AGENT_TAB_RECORDS_STORAGE_KEY] : [];
+      } catch {
+        /* durable records are best-effort; session restore below still applies */
+      }
+      const recordById = new Map();
+      for (const raw of storedRecords) {
+        const rec = parseStoredRecord(raw);
+        if (rec && !purgedBeforeRestore.has(rec.tabId) && keepOpenBeforeRestore.get(rec.tabId) !== false) {
+          recordById.set(rec.tabId, rec);
+        }
+      }
       for (const raw of stored.lentTabs || []) {
         const id = Number(raw);
         if (Number.isInteger(id) && !purgedBeforeRestore.has(id)) lentTabs?.add(id);
       }
+      const sessionAgentIds = new Set();
       for (const raw of stored.agentTabs || []) {
         const id = Number(raw);
-        if (Number.isInteger(id) && !purgedBeforeRestore.has(id)) agentTabs?.add(id);
+        if (Number.isInteger(id) && !purgedBeforeRestore.has(id)) sessionAgentIds.add(id);
+      }
+      // Candidates come from session storage (survives a worker restart) and from the durable
+      // records (survive an extension reload). Session candidates without a record are trusted
+      // as before: session storage only exists within one browser session with no reload since
+      // the persist, so it cannot carry a recycled id. Record candidates must validate against
+      // the live tab; anything that does not match exactly is dropped, never adopted.
+      let recordsDirty = recordById.size !== storedRecords.length;
+      const candidates = new Set([...sessionAgentIds, ...recordById.keys()]);
+      for (const id of candidates) {
+        const rec = recordById.get(id);
+        if (!rec) {
+          agentTabs?.add(id);
+          continue;
+        }
+        const live = await chromeApi.tabs?.get?.(id).catch(() => null);
+        const fp = fingerprintOf(live);
+        if (!fp || live.pinned === true || !sameFingerprint(rec, fp)) {
+          recordsDirty = true;
+          continue;
+        }
+        agentTabs?.add(id);
+        agentTabRecords.set(id, rec);
       }
       for (const raw of stored.keepOpenTabs || []) {
         const id = Number(raw);
         if (Number.isInteger(id) && !purgedBeforeRestore.has(id) && !keepOpenBeforeRestore.has(id)) {
           keepOpenTabs.add(id);
         }
+      }
+      for (const rec of agentTabRecords.values()) {
+        if (rec.keepOpen && !keepOpenBeforeRestore.has(rec.tabId)) keepOpenTabs.add(rec.tabId);
+        const wantKeepOpen = keepOpenTabs.has(rec.tabId);
+        if (rec.keepOpen !== wantKeepOpen) {
+          rec.keepOpen = wantKeepOpen;
+          recordsDirty = true;
+        }
+      }
+      if (recordsDirty) await writeRecordsNow().catch(() => {});
+      // Legacy session-only tabs get a durable record now, so the next reload finds one.
+      for (const id of agentTabs || []) {
+        if (!agentTabRecords.has(id)) syncAgentTabFingerprint(id).catch(() => {});
       }
       if (stored.agentTabLastUsed && typeof stored.agentTabLastUsed === "object") {
         for (const [rawId, rawTs] of Object.entries(stored.agentTabLastUsed)) {
@@ -253,6 +380,11 @@ export function createTabCleanup({
     if (!restored) keepOpenBeforeRestore.set(tabId, Boolean(keepOpen));
     if (keepOpen) keepOpenTabs.add(tabId);
     else keepOpenTabs.delete(tabId);
+    const rec = agentTabRecords.get(tabId);
+    if (rec && rec.keepOpen !== Boolean(keepOpen)) {
+      rec.keepOpen = Boolean(keepOpen);
+      persistRecords().catch(() => {});
+    }
     persistState().catch(() => {});
   }
 
@@ -262,9 +394,13 @@ export function createTabCleanup({
   }
 
   async function release(tabId) {
-    if (!restored) keepOpenBeforeRestore.set(tabId, false);
+    if (!restored) {
+      keepOpenBeforeRestore.set(tabId, false);
+      purgedBeforeRestore.add(tabId);
+    }
     keepOpenTabs.delete(tabId);
     lastUsedAt.delete(tabId);
+    if (agentTabRecords.delete(tabId)) persistRecords().catch(() => {});
     persistState().catch(() => {});
     return releaseAgentTab(tabId, chromeApi);
   }
@@ -279,8 +415,10 @@ export function createTabCleanup({
     const hadKeepOpen = keepOpenTabs.delete(tabId);
     const wasAgent = agentTabs?.delete(tabId) ?? false;
     const wasLent = lentTabs?.delete(tabId) ?? false;
-    if (hadLastUsed || hadKeepOpen || wasAgent || wasLent) {
+    const hadRecord = agentTabRecords.delete(tabId);
+    if (hadLastUsed || hadKeepOpen || wasAgent || wasLent || hadRecord) {
       persistState().catch(() => {});
+      if (hadRecord) persistRecords().catch(() => {});
     }
     onPurgeTab?.(tabId, { wasAgent, wasLent });
     return { wasAgent, wasLent };
@@ -333,6 +471,8 @@ export function createTabCleanup({
   return {
     lastUsedAt,
     keepOpenTabs,
+    agentTabRecords,
+    syncAgentTabFingerprint,
     stateReady,
     restoreState,
     persistState,

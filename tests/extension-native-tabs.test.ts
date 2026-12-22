@@ -3,7 +3,7 @@ import type { InvokeResult } from "@agent-software/core";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
 import { ATTACHED_STORAGE_KEY, createDebuggerHub, createSerialQueue, isForeignFrameError } from "../extension/lib/debugger-hub.js";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
-import { closeTabSafely, createTabCleanup, protectAgentTab, selectAgentTabsToClose, sweepIdleAgentTabs, unmuteIfOurs } from "../extension/lib/tab-cleanup.js";
+import { AGENT_TAB_RECORDS_STORAGE_KEY, closeTabSafely, createTabCleanup, protectAgentTab, selectAgentTabsToClose, sweepIdleAgentTabs, unmuteIfOurs } from "../extension/lib/tab-cleanup.js";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
 import { AGENT_GROUPS_STORAGE_KEY, agentGroupTitleRe, createWindowGroups, findTargetWindow, normalizeNavigateUrl, openAgentTab, waitForBlankTabReady } from "../extension/lib/window-groups.js";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
@@ -1095,6 +1095,111 @@ describe("tab-cleanup", () => {
     expect(directSwept).toEqual([]);
     expect(directClosed).toEqual([]);
     expect(unrestoredLastUsed.get(44)).toBe(now);
+  });
+
+  test("durable fingerprint record survives a session wipe (extension reload) when the live tab matches", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [
+        { id: 10, windowId: 1, url: "https://agent.test/page", title: "Agent Page", active: false, groupId: 77 },
+        { id: 11, windowId: 1, url: "https://agent.test/page", title: "Agent Page", active: false, groupId: -1 },
+      ],
+    });
+    const agentTabs1 = new Set([10]);
+    const cleanup1 = createTabCleanup({ chrome: fake.chrome, agentTabs: agentTabs1, lentTabs: new Set() });
+    await cleanup1.stateReady;
+    await cleanup1.syncAgentTabFingerprint(10);
+    await cleanup1.persistState(); // flushes the queued local write behind the session write
+    expect(fake.localStore.get(AGENT_TAB_RECORDS_STORAGE_KEY)).toEqual([
+      { tabId: 10, url: "https://agent.test/page", title: "Agent Page", windowId: 1, groupId: 77, keepOpen: false },
+    ]);
+
+    // Extension reload: storage.session is wiped, storage.local and the live tabs survive.
+    fake.sessionStore.clear();
+    const agentTabs2 = new Set<number>();
+    const cleanup2 = createTabCleanup({ chrome: fake.chrome, agentTabs: agentTabs2, lentTabs: new Set() });
+    await cleanup2.stateReady;
+    expect(agentTabs2.has(10)).toBe(true);
+    // A user tab that merely shares the page is never adopted: it has no record.
+    expect(agentTabs2.has(11)).toBe(false);
+  });
+
+  test("fingerprint refresh follows navigation, so reload validates against the current page", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [{ id: 10, windowId: 1, url: "https://agent.test/start", title: "Start", active: false, groupId: 77 }],
+    });
+    const agentTabs1 = new Set([10]);
+    const cleanup1 = createTabCleanup({ chrome: fake.chrome, agentTabs: agentTabs1, lentTabs: new Set() });
+    await cleanup1.stateReady;
+    await cleanup1.syncAgentTabFingerprint(10);
+    const live = fake.tabMap.get(10)!;
+    live.url = "https://agent.test/next";
+    live.title = "Next Page";
+    expect(await cleanup1.syncAgentTabFingerprint(10, { ...live })).toBe(true);
+    await cleanup1.persistState();
+    expect(fake.localStore.get(AGENT_TAB_RECORDS_STORAGE_KEY)).toEqual([
+      { tabId: 10, url: "https://agent.test/next", title: "Next Page", windowId: 1, groupId: 77, keepOpen: false },
+    ]);
+
+    fake.sessionStore.clear();
+    const agentTabs2 = new Set<number>();
+    const cleanup2 = createTabCleanup({ chrome: fake.chrome, agentTabs: agentTabs2, lentTabs: new Set() });
+    await cleanup2.stateReady;
+    expect(agentTabs2.has(10)).toBe(true);
+  });
+
+  test("durable record is dropped when the live tab no longer matches (recycled id, moved, pinned, or gone)", async () => {
+    const record = { tabId: 10, url: "https://agent.test/", title: "Agent", windowId: 1, groupId: 77, keepOpen: false };
+    const variants: Array<[string, Record<string, unknown> | null]> = [
+      ["different url (user tab reusing the id)", { url: "https://user.test/" }],
+      ["different title", { title: "User Page" }],
+      ["different window", { windowId: 2 }],
+      ["ungrouped user tab", { groupId: -1 }],
+      ["pinned by the user", { pinned: true }],
+      ["tab gone", null],
+    ];
+    for (const [name, patch] of variants) {
+      const fake = makeFakeChrome({
+        windows: [
+          { id: 1, type: "normal", state: "normal", focused: true },
+          { id: 2, type: "normal", state: "normal", focused: false },
+        ],
+        tabs:
+          patch === null
+            ? []
+            : [{ id: 10, windowId: 1, url: "https://agent.test/", title: "Agent", active: false, groupId: 77, ...(patch as object) }],
+      });
+      fake.localStore.set(AGENT_TAB_RECORDS_STORAGE_KEY, structuredClone([record]));
+      const agentTabs = new Set<number>();
+      const cleanup = createTabCleanup({ chrome: fake.chrome, agentTabs, lentTabs: new Set() });
+      await cleanup.stateReady;
+      expect([name, agentTabs.has(10)]).toEqual([name, false]);
+      expect(fake.localStore.get(AGENT_TAB_RECORDS_STORAGE_KEY)).toEqual([]);
+    }
+  });
+
+  test("purge and user-claim release drop the durable record", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [
+        { id: 10, windowId: 1, url: "https://agent.test/a", title: "A", active: false, groupId: 77 },
+        { id: 11, windowId: 1, url: "https://agent.test/b", title: "B", active: false, groupId: 77 },
+      ],
+    });
+    const agentTabs = new Set([10, 11]);
+    const cleanup = createTabCleanup({ chrome: fake.chrome, agentTabs, lentTabs: new Set() });
+    await cleanup.stateReady;
+    await cleanup.syncAgentTabFingerprint(10);
+    await cleanup.syncAgentTabFingerprint(11);
+    await cleanup.persistState();
+    expect((fake.localStore.get(AGENT_TAB_RECORDS_STORAGE_KEY) as unknown[]).length).toBe(2);
+
+    cleanup.purge(10);
+    await cleanup.release(11);
+    await cleanup.persistState();
+    expect(fake.localStore.get(AGENT_TAB_RECORDS_STORAGE_KEY)).toEqual([]);
+    expect(cleanup.agentTabRecords.size).toBe(0);
   });
 });
 
