@@ -6,6 +6,7 @@
  */
 import type { InvokeResult } from "@agent-software/core";
 import type { ElementStep } from "./page-helpers";
+import { parseUnsavedProbe, UNSAVED_PROBE_EXPRESSION, unsavedRefusal } from "./unsaved";
 
 type Json = Record<string, unknown>;
 type Invoker = (operation: string, input?: Json) => Promise<InvokeResult>;
@@ -235,7 +236,22 @@ export async function inspectPerf(invoke: Invoker, input: Json, targetId?: strin
   });
   if (!start.ok) return start;
   try {
-    if (reload) await cdp("Page.reload", { ignoreCache: false });
+    if (reload) {
+      // Perf reload unloads the page too: same unsaved-work stop as nav. With
+      // leave:true, a dialog-blocked reload is retried once after accepting the
+      // beforeunload dialog through CDP, so no box is shown.
+      const leave = input["leave"] === true;
+      const probeRes = await cdp("Runtime.evaluate", { expression: UNSAVED_PROBE_EXPRESSION, returnByValue: true });
+      const probeValue = probeRes.ok ? ((probeRes.data as Json | undefined)?.["result"] as Json | undefined)?.["value"] : undefined;
+      const refusal = unsavedRefusal(parseUnsavedProbe(probeValue), "reload", leave);
+      if (refusal) return failure("EXECUTION_FAILED", refusal);
+      let reloaded = await cdp("Page.reload", { ignoreCache: false });
+      if (!reloaded.ok && leave && /dialog/i.test(JSON.stringify(reloaded.error))) {
+        await cdp("Page.handleJavaScriptDialog", { accept: true }).catch(() => undefined);
+        reloaded = await cdp("Page.reload", { ignoreCache: false });
+      }
+      if (!reloaded.ok) return reloaded;
+    }
     await sleep(durationMs);
   } finally {
     await cdp("Tracing.end").catch(() => {});

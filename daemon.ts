@@ -285,8 +285,9 @@ export async function serveDaemon(capabilityDir: string, socketPath: string): Pr
         return text(value, (data) => data.value, wrap, notice);
       }
       case "close": {
+        const leaveClose = url.searchParams.get("leave") === "1";
         const { value, notice } = await runWithFallbackNotice(() =>
-          invoke("close_target", targetId ? { targetId } : {}),
+          invoke("close_target", { ...(targetId ? { targetId } : {}), ...(leaveClose ? { leave: true } : {}) }),
         );
         return text(
           value,
@@ -306,6 +307,7 @@ export async function serveDaemon(capabilityDir: string, socketPath: string): Pr
                 url: body,
                 until: url.searchParams.get("until") ?? "",
                 snap: url.searchParams.get("snap") === "1",
+                ...(url.searchParams.get("leave") === "1" ? { leave: true } : {}),
                 newWindow: url.searchParams.get("new_window") === "1",
                 keepOpen: url.searchParams.get("keep_open") === "1",
                 ...(url.searchParams.get("new_tab") === "1" ? { newTab: true } : {}),
@@ -339,9 +341,17 @@ export async function serveDaemon(capabilityDir: string, socketPath: string): Pr
         }
         const navScope = browser ? { browser, explicitTargetId } : undefined;
         const shouldWrap = wrap && UNTRUSTED_PAGE_ACTIONS.has(operation) && !parsed.value["out"];
+        // A killed client must end a waiting handoff, not leave it running in the
+        // extension. The request signal aborts when the socket client goes away.
+        const clientController = new AbortController();
+        try {
+          request.signal?.addEventListener("abort", () => clientController.abort(), { once: true });
+        } catch {
+          /* no signal on this transport: handoff expiry in the extension still bounds it */
+        }
         return text(
           await requestBrowser.run(navScope, () =>
-            handlePage(operation, { ...parsed.value, _natural: undefined, ...callerNatural, ...(quiet ? { quiet: true } : {}) }, explicitTargetId),
+            handlePage(operation, { ...parsed.value, _natural: undefined, ...callerNatural, ...(quiet ? { quiet: true } : {}) }, explicitTargetId, clientController.signal),
           ),
           (data) => data.value,
           shouldWrap,

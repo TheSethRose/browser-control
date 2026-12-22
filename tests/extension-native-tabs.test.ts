@@ -59,6 +59,8 @@ function makeFakeChrome({
 
   const onUpdatedListeners = new Set<(...args: any[]) => void>();
   const onRemovedListeners = new Set<(...args: any[]) => void>();
+  const onActivatedListeners = new Set<(...args: any[]) => void>();
+  const onFocusChangedListeners = new Set<(...args: any[]) => void>();
 
   const sessionStore = new Map<string, unknown>();
   const localStore = new Map<string, unknown>();
@@ -111,6 +113,10 @@ function makeFakeChrome({
       local: makeStorage(localStore, "local"),
     },
     windows: {
+      onFocusChanged: {
+        addListener: (fn: (...args: any[]) => void) => onFocusChangedListeners.add(fn),
+        removeListener: (fn: (...args: any[]) => void) => onFocusChangedListeners.delete(fn),
+      },
       async getLastFocused(_opts?: unknown) {
         record("windows.getLastFocused", _opts);
         const id = lastFocusedWindowId ?? [...winMap.values()].find((w) => w.focused)?.id;
@@ -161,6 +167,10 @@ function makeFakeChrome({
       },
     },
     tabs: {
+      onActivated: {
+        addListener: (fn: (...args: any[]) => void) => onActivatedListeners.add(fn),
+        removeListener: (fn: (...args: any[]) => void) => onActivatedListeners.delete(fn),
+      },
       onUpdated: {
         addListener: (fn: (...args: any[]) => void) => onUpdatedListeners.add(fn),
         removeListener: (fn: (...args: any[]) => void) => onUpdatedListeners.delete(fn),
@@ -302,6 +312,16 @@ function makeFakeChrome({
     emitTabRemoved(tabId: number) {
       tabMap.delete(tabId);
       for (const fn of [...onRemovedListeners]) fn(tabId);
+    },
+    emitActivated(tabId: number) {
+      const tab = tabMap.get(tabId);
+      if (!tab) return;
+      for (const t of tabMap.values()) if (t.windowId === tab.windowId) t.active = t.id === tabId;
+      for (const fn of [...onActivatedListeners]) fn({ tabId, windowId: tab.windowId });
+    },
+    emitWindowFocus(windowId: number) {
+      for (const w of winMap.values()) w.focused = w.id === windowId;
+      for (const fn of [...onFocusChangedListeners]) fn(windowId);
     },
   };
 }
@@ -448,6 +468,89 @@ describe("window-groups", () => {
     expect(fake.groupMap.get(10)?.title).toBe("Agents · 2");
     expect(agentTabs.has(3)).toBe(true);
     expect(adoptedEvents).toEqual([{ openerTabId: 2, tabId: 3, url: "https://popup.test" }]);
+  });
+
+  test("popup adoption does not pull the user back when they move to another tab during adoption", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [
+        { id: 1, windowId: 1, url: "https://user.test", active: true, index: 0, groupId: -1 },
+        { id: 2, windowId: 1, url: "https://agent.test", active: false, index: 1, groupId: -1 },
+        { id: 3, windowId: 1, url: "https://popup.test", active: true, index: 2, groupId: -1 },
+        { id: 4, windowId: 1, url: "https://user-other.test", active: false, index: 3, groupId: -1 },
+      ],
+    });
+    const agentTabs = new Set([2]);
+    const wg = createWindowGroups({
+      chrome: fake.chrome,
+      getSettings: () => ({ tabGroupMode: "none", autoCollapse: true }),
+      isAgentTab: (id: number) => agentTabs.has(id),
+      // Seth switches to tab 4 while adoption is between its two restore steps.
+      onAdoptPopup: async () => {
+        fake.emitActivated(4);
+      },
+      onPopupAdoptedEvent: () => {},
+    });
+    await wg.handleTabActivated({ tabId: 1, windowId: 1 });
+    await wg.handleTabActivated({ tabId: 3, windowId: 1 });
+
+    const handled = await wg.handleCreatedNavigationTarget({
+      sourceTabId: 2,
+      tabId: 3,
+      url: "https://popup.test",
+    });
+
+    expect(handled).toBe(true);
+    // First restore ran before the move; the second restore must not fire.
+    const restoresToUserTab = fake.calls.filter(
+      (c) => c.api === "tabs.update" && c.args[0] === 1 && (c.args[1] as Record<string, unknown>)?.["active"] === true,
+    );
+    expect(restoresToUserTab).toHaveLength(1);
+    expect(fake.tabMap.get(4)?.active).toBe(true);
+    expect(fake.tabMap.get(1)?.active).toBe(false);
+  });
+
+  test("popup adoption does not restore at all when the user moved before the first restore check", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [
+        { id: 1, windowId: 1, url: "https://user.test", active: true, index: 0, groupId: -1 },
+        { id: 2, windowId: 1, url: "https://agent.test", active: false, index: 1, groupId: -1 },
+        { id: 3, windowId: 1, url: "https://popup.test", active: true, index: 2, groupId: -1 },
+        { id: 4, windowId: 1, url: "https://user-other.test", active: false, index: 3, groupId: -1 },
+      ],
+    });
+    const agentTabs = new Set([2]);
+    const wg = createWindowGroups({
+      chrome: fake.chrome,
+      getSettings: () => ({ tabGroupMode: "none", autoCollapse: true }),
+      isAgentTab: (id: number) => agentTabs.has(id),
+      onAdoptPopup: async () => {},
+      onPopupAdoptedEvent: () => {},
+    });
+    await wg.handleTabActivated({ tabId: 1, windowId: 1 });
+    await wg.handleTabActivated({ tabId: 3, windowId: 1 });
+
+    // Seth moves to tab 4 during the adoption awaits, before the restore check reads
+    // the live active tab.
+    const origQuery = fake.chrome.tabs.query;
+    fake.chrome.tabs.query = async (q: { active?: boolean; windowId?: number; groupId?: number }) => {
+      if (q?.active === true) fake.emitActivated(4);
+      return origQuery(q);
+    };
+
+    const handled = await wg.handleCreatedNavigationTarget({
+      sourceTabId: 2,
+      tabId: 3,
+      url: "https://popup.test",
+    });
+
+    expect(handled).toBe(true);
+    const restoresToUserTab = fake.calls.filter(
+      (c) => c.api === "tabs.update" && c.args[0] === 1 && (c.args[1] as Record<string, unknown>)?.["active"] === true,
+    );
+    expect(restoresToUserTab).toHaveLength(0);
+    expect(fake.tabMap.get(4)?.active).toBe(true);
   });
 
   test("user group titled Agents is never touched and extension group ids persist across SW restart", async () => {
@@ -1235,7 +1338,7 @@ describe("page-runner handoff command", () => {
     expect(extCalls).toEqual([
       {
         op: "handoff_start",
-        params: { targetId: "extension:42", message: "Sign in to continue", handoffId: startedId },
+        params: { targetId: "extension:42", message: "Sign in to continue", handoffId: startedId, timeoutMs: 600_000 },
       },
     ]);
   });
@@ -1264,6 +1367,43 @@ describe("page-runner handoff command", () => {
     expect(res.ok ? "" : res.error.message).toBe("HANDOFF_TIMEOUT: handoff timed out after 2s");
 
     expect(calls.some((c) => c.op === "execute_cdp")).toBe(false);
+    expect(extCalls.map((c) => c.op)).toEqual(["handoff_start", "handoff_clear"]);
+    expect(extCalls[1]?.params).toEqual({ targetId: "extension:42", handoffId: startedId });
+  });
+
+  test("handoff whose client goes away is cleared in the extension and returns HANDOFF_ABORTED", async () => {
+    let startedId = "";
+    const extCalls: Array<{ op: string; params: Record<string, unknown> }> = [];
+    const invoke = async (op: string, input: Record<string, unknown> = {}): Promise<InvokeResult> => {
+      if (op === "read_events") return { ok: true, data: { events: [] } };
+      if (op === "wait_for_event") {
+        // The user never clicks Continue within the test's patience.
+        return new Promise<InvokeResult>((resolve) => {
+          const timer = setTimeout(
+            () => resolve({ ok: true, data: { found: false, timedOut: true, waitedMs: 5_000 } }),
+            5_000,
+          );
+          (timer as unknown as { unref?: () => void }).unref?.();
+        });
+      }
+      return { ok: true, data: {} };
+    };
+    const extensionRequest = async (op: string, params: Record<string, unknown> = {}) => {
+      extCalls.push({ op, params });
+      if (op === "handoff_start") startedId = String(params["handoffId"] ?? "");
+      return { ok: true };
+    };
+    const handle = createPageHelperHandler(invoke, undefined, undefined, { extensionRequest });
+    const controller = new AbortController();
+    const pending = handle("handoff", { message: "Sign in", timeout: 60 }, "extension:42", controller.signal);
+    for (let i = 0; i < 100 && !extCalls.some((c) => c.op === "handoff_start"); i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(startedId).not.toBe("");
+    controller.abort();
+    const res = await pending;
+    expect(res.ok).toBe(false);
+    expect(res.ok ? "" : res.error.message).toContain("HANDOFF_ABORTED");
     expect(extCalls.map((c) => c.op)).toEqual(["handoff_start", "handoff_clear"]);
     expect(extCalls[1]?.params).toEqual({ targetId: "extension:42", handoffId: startedId });
   });

@@ -2722,6 +2722,7 @@ export function createPageHelperHandler(
     input: Json,
     targetId: string | undefined,
     resolved: ResolvedTarget,
+    clientSignal?: AbortSignal,
   ): Promise<InvokeResult> {
     const extTarget = extensionTabOf(targetId) !== undefined ? targetId : resolved.extensionTarget;
     const extTabId = extensionTabOf(extTarget);
@@ -2776,24 +2777,44 @@ export function createPageHelperHandler(
 
     const handoffId = randomUUID();
     activeHandoffs.set(extTabId, handoffId);
+    let onClientAbort: (() => void) | undefined;
 
     try {
       // Drop any stale handoff completion events for this tab before showing the overlay.
       await invoke("read_events", { method: "bc.handoffDone", targetId: extTarget, clear: true }).catch(() => {});
 
-      const started = await callExtensionHandoff("handoff_start", { message, handoffId });
+      const started = await callExtensionHandoff("handoff_start", { message, handoffId, timeoutMs });
       if (!started.ok) return started;
+
+      // If the caller dies (killed agent, closed terminal), end the handoff now
+      // instead of leaving it waiting in the extension for a Continue click that
+      // would complete a handoff nobody is waiting on any more. Clearing by id
+      // makes a late Continue a no-op in the extension.
+      const clientGone = clientSignal
+        ? new Promise<never>((_resolve, reject) => {
+            onClientAbort = () => reject(new Error("HANDOFF_ABORTED"));
+            if (clientSignal.aborted) onClientAbort();
+            else clientSignal.addEventListener("abort", onClientAbort, { once: true });
+          })
+        : undefined;
 
       const deadline = Date.now() + timeoutMs;
       while (true) {
         const remainingMs = Math.max(1, deadline - Date.now());
-        const waited = await invoke("wait_for_event", {
+        const waitCall = invoke("wait_for_event", {
           method: "bc.handoffDone",
           targetId: extTarget,
           match: { handoffId },
           timeoutMs: remainingMs,
           consumeBuffer: true,
         });
+        let waited: Awaited<ReturnType<Invoker>>;
+        try {
+          waited = clientGone ? await Promise.race([waitCall, clientGone]) : await waitCall;
+        } catch {
+          await callExtensionHandoff("handoff_clear", { handoffId }).catch(() => {});
+          return failure("EXECUTION_FAILED", "HANDOFF_ABORTED: the waiting client went away; handoff ended");
+        }
         if (!waited.ok) {
           await callExtensionHandoff("handoff_clear", { handoffId }).catch(() => {});
           return waited;
@@ -2815,6 +2836,7 @@ export function createPageHelperHandler(
       const secs = Math.max(1, Math.round(timeoutMs / 1000));
       return failure("EXECUTION_FAILED", `HANDOFF_TIMEOUT: handoff timed out after ${secs}s`);
     } finally {
+      if (onClientAbort && clientSignal) clientSignal.removeEventListener("abort", onClientAbort);
       if (activeHandoffs.get(extTabId) === handoffId) {
         activeHandoffs.delete(extTabId);
       }
@@ -3135,14 +3157,19 @@ export function createPageHelperHandler(
     return result;
   }
 
-  async function handlePage(action: string, input: Json, rawTargetId?: string): Promise<InvokeResult> {
+  async function handlePage(
+    action: string,
+    input: Json,
+    rawTargetId?: string,
+    clientSignal?: AbortSignal,
+  ): Promise<InvokeResult> {
     const resolved = await resolveTargetBackend(rawTargetId);
     const { extensionTarget, cdpTarget } = resolved;
     if (rawTargetId === undefined) implicitCdpTarget = cdpTarget;
     const targetId = rawTargetId ?? extensionTarget;
     const file = options.pacingFile;
     // A nested command (nav --snap, recipe run) runs inside its caller's pacing.
-    if (!file || action === "pace" || paceStore.getStore()) return runPageAction(action, input, rawTargetId, resolved, targetId);
+    if (!file || action === "pace" || paceStore.getStore()) return runPageAction(action, input, rawTargetId, resolved, targetId, clientSignal);
     const state = loadPacing(file);
     let host = action === "nav" ? hostOf(String(input["url"] ?? "")) : (siteByTab.get(tabKeyOf(targetId)) ?? "");
     if (host === "" && action !== "nav" && hasCarefulHost(state, now())) {
@@ -3154,7 +3181,7 @@ export function createPageHelperHandler(
     const paced: Json =
       level === "fast" && input["natural"] !== true ? { ...input, fast: true } : fastIgnored ? { ...input, fast: undefined } : input;
     const ctx: { host: string; level: PaceLevel; lastHost?: string } = { host, level };
-    const res = await paceStore.run(ctx, () => runPageAction(action, paced, rawTargetId, resolved, targetId));
+    const res = await paceStore.run(ctx, () => runPageAction(action, paced, rawTargetId, resolved, targetId, clientSignal));
     return withPacing(res, ctx.lastHost || host, fastIgnored, file, targetId);
   }
 
@@ -3247,6 +3274,7 @@ export function createPageHelperHandler(
     rawTargetId: string | undefined,
     resolved: Awaited<ReturnType<typeof resolveTargetBackend>>,
     targetId: string | undefined,
+    clientSignal?: AbortSignal,
   ): Promise<InvokeResult> {
     const { cdpTarget } = resolved;
     const quiet = input["quiet"] === true;
@@ -3369,7 +3397,7 @@ export function createPageHelperHandler(
         return runEmulate(input, targetId, cdpTarget);
 
       case "handoff":
-        return runHandoff(input, targetId, resolved);
+        return runHandoff(input, targetId, resolved, clientSignal);
 
       case "solve_captcha": {
         const verify = input["verify"] === true;
@@ -3796,6 +3824,7 @@ export function createPageHelperHandler(
           until,
           ...(navTarget ? { targetId: navTarget } : {}),
           ...(input["newWindow"] === true ? { newWindow: true } : {}),
+          ...(input["leave"] === true ? { leave: true } : {}),
           ...(input["keepOpen"] === true ? { keepOpen: true } : {}),
           ...(forceNewTab ? { newTab: true } : {}),
           ...(sessionKey ? { sessionKey } : {}),
@@ -3967,11 +3996,16 @@ export function createPageHelperHandler(
     invoke("evaluate", { expression, ...(tid ? { targetId: tid } : {}) }),
   );
 
-  const handlePageWithRemedies = async (action: string, input: Json, targetId?: string): Promise<InvokeResult> => {
+  const handlePageWithRemedies = async (
+    action: string,
+    input: Json,
+    targetId?: string,
+    clientSignal?: AbortSignal,
+  ): Promise<InvokeResult> => {
     // One receipt per command: a `do` or a hover-then-click may shorten several paths, and the caller hears it once.
     shortPathAckMs = undefined;
     // One command, one fallback notice, however many of its operations fell back to remote debugging.
-    const { value, notice } = await runWithFallbackNotice(() => handlePage(action, input, targetId));
+    const { value, notice } = await runWithFallbackNotice(() => handlePage(action, input, targetId, clientSignal));
     const res = value.ok ? value : failure(value.error.code, withRemedy(value.error.message));
     return withFallback(withShortPath(res), notice);
   };

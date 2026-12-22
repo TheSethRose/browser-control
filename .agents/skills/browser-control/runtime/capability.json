@@ -136,11 +136,15 @@
     },
     {
       "name": "close_target",
-      "description": "Close an agent-opened tab on the extension backend. Refuses tabs Browser Control did not open. With no targetId, closes the active extension tab.",
+      "description": "Close an agent-opened tab on the extension backend. Refuses tabs Browser Control did not open, and refuses to close a tab with unsaved work unless leave is true. With no targetId, closes the active extension tab.",
       "inputs": {
         "type": "object",
         "properties": {
-          "targetId": { "type": "string" }
+          "targetId": { "type": "string" },
+          "leave": {
+            "type": "boolean",
+            "description": "Discard unsaved work on an agent-opened tab instead of refusing with UNSAVED_WORK. Never applies to tabs Browser Control did not open."
+          }
         }
       },
       "outputs": {
@@ -193,7 +197,7 @@
     },
     {
       "name": "navigate",
-      "description": "Navigate the target to a URL and wait for its load event (or, with until:\"domcontentloaded\", only until the document is parsed). loaded:false means the page was still loading at timeoutMs (default 30000); a failed navigation is an error. Wraps Page.navigate.",
+      "description": "Navigate the target to a URL and wait for its load event (or, with until:\"domcontentloaded\", only until the document is parsed). loaded:false means the page was still loading at timeoutMs (default 30000); a failed navigation is an error. Refuses with UNSAVED_WORK instead of navigating away from a page with unsaved work, unless leave is true. Wraps Page.navigate.",
       "inputs": {
         "type": "object",
         "required": ["url"],
@@ -217,6 +221,10 @@
           "keepOpen": {
             "type": "boolean",
             "description": "Keep an agent tab open past idle cleanup. Extension only; ignored over remote debugging."
+          },
+          "leave": {
+            "type": "boolean",
+            "description": "Discard unsaved work instead of refusing with UNSAVED_WORK when the current page has a beforeunload guard or dirty form fields. On the extension backend this never applies to tabs Browser Control did not open."
           }
         }
       },

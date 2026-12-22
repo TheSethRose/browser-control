@@ -21,6 +21,7 @@ import {
 } from "./session";
 import { createBackends } from "./backends/registry";
 import { backendOrder, route } from "./backends/router";
+import { parseUnsavedProbe, probeHref, UNSAVED_PROBE_EXPRESSION, unsavedRefusal } from "./unsaved";
 
 /** The connection operations act on. */
 let connection: CdpConnection | undefined;
@@ -315,11 +316,27 @@ const cdpOperations: Record<string, OperationHandler> = {
     if (!url) throw new Error("INPUT_INVALID: url is required");
     const conn = getConnection();
     const targetId = str(input["targetId"]);
+    const leave = input["leave"] === true;
     await conn.call("Page.enable", {}, { targetId });
     const sessionId = await eventSession(conn, targetId, undefined);
     const until = str(input["until"]) ?? "load";
     if (until !== "load" && until !== "domcontentloaded") {
       throw new Error("INPUT_INVALID: until must be load or domcontentloaded");
+    }
+    // Unsaved-work probe before anything unloads: a guarded page stops here with a
+    // clear error instead of Chrome putting a "Leave site?" box on the tab. A
+    // hash-only change does not unload, so it skips the refusal.
+    const probeEval = (await conn
+      .call("Runtime.evaluate", { expression: UNSAVED_PROBE_EXPRESSION, returnByValue: true }, { targetId })
+      .catch(() => undefined)) as { result?: { value?: unknown } } | undefined;
+    const probeValue = probeEval?.result?.value;
+    const probe = parseUnsavedProbe(probeValue);
+    const stripHash = (u: string) => u.split("#")[0];
+    const href = probeHref(probeValue);
+    const hashOnlyChange = href !== "" && href !== url && stripHash(href) === stripHash(url);
+    if (!hashOnlyChange) {
+      const refusal = unsavedRefusal(probe, "navigate away from", leave);
+      if (refusal) throw new Error(refusal);
     }
     const loadEvent = {
       method: until === "load" ? "Page.loadEventFired" : "Page.domContentEventFired",
@@ -327,12 +344,37 @@ const cdpOperations: Record<string, OperationHandler> = {
     };
     // Drop stale load events so only this navigation's can match.
     conn.readEvents(loadEvent, 0, true);
+    conn.readEvents({ method: "Page.javascriptDialogOpening", sessionId }, 0, true);
     const nav = (await conn.call("Page.navigate", { url }, { targetId })) as {
       frameId?: string;
       loaderId?: string;
       errorText?: string;
     };
     if (nav.errorText) throw new Error(`NAVIGATION_FAILED: ${nav.errorText} (${url})`);
+    // A beforeunload dialog the probe missed (handler-only guard, JS-only dirty
+    // state): with leave, accept it invisibly through CDP; without leave, dismiss
+    // it so the navigation cancels and the unsaved work stays put.
+    if (!hashOnlyChange) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const dialog = await conn.waitForEvent(
+          { method: "Page.javascriptDialogOpening", sessionId },
+          attempt === 0 ? 1_500 : 300,
+          true,
+        );
+        if (!dialog.found) break;
+        const params = dialog.event.params as { type?: unknown } | undefined;
+        if (params?.type !== "beforeunload") break;
+        await conn
+          .call("Page.handleJavaScriptDialog", { accept: leave }, { targetId })
+          .catch(() => undefined);
+        if (!leave) {
+          throw new Error(
+            `UNSAVED_WORK: this page has unsaved changes (beforeunload dialog); navigation cancelled. ` +
+              `Save the work on the page first, then retry, or rerun with leave:true (CLI: --leave) to discard it.`,
+          );
+        }
+      }
+    }
     // No loaderId means a same-document navigation: no load event will fire.
     const loaded =
       !nav.loaderId ||

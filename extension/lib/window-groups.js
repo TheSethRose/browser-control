@@ -639,36 +639,67 @@ export function createWindowGroups({
     const restoreTabId =
       typeof targetWindowId === "number" ? getRestoreTabForWindow(targetWindowId, tabId) : undefined;
 
-    // Immediately restore the user's previous active tab so the popup never steals focus.
-    if (popupTab && typeof openerTab?.windowId === "number" && popupTab.windowId !== openerTab.windowId) {
-      await chromeApi.tabs.move?.(tabId, { windowId: openerTab.windowId, index: -1 }).catch(() => {});
-      await chromeApi.windows?.update?.(openerTab.windowId, { focused: true }).catch(() => {});
-    }
-    if (typeof restoreTabId === "number") {
-      await chromeApi.tabs.update(restoreTabId, { active: true }).catch(() => {});
-    }
-
-    const url = String(details.url || popupTab?.url || "");
-    await onAdoptPopup({ openerTabId: sourceTabId, tabId, url });
-
-    // Move the popup into the opener's group (or the shared agent group).
-    const preferredGroupId =
-      typeof openerTab?.groupId === "number" && openerTab.groupId !== TAB_GROUP_ID_NONE
-        ? openerTab.groupId
-        : undefined;
-    if (preferredGroupId !== undefined || getSettings().tabGroupMode !== "none") {
-      await addTabToAgentGroup(tabId, { preferredGroupId });
-    }
-
-    if (typeof restoreTabId === "number") {
-      await chromeApi.tabs.update(restoreTabId, { active: true }).catch(() => {});
-      if (typeof targetWindowId === "number") {
-        await collapseAgentGroupInWindow(targetWindowId, restoreTabId);
+    // Absorb the popup without ever pulling the user back to a tab they have since
+    // left. Same pattern as restoreAfterHandoff: watch for the user moving, and
+    // re-check the live active tab before every restoring move. The popup itself
+    // becoming active is Chrome's doing, not the user's, so it never counts as a move.
+    let userMoved = false;
+    const onActivated = ({ tabId: activatedId, windowId }) => {
+      if (windowId !== targetWindowId) return;
+      if (activatedId === tabId || activatedId === restoreTabId || activatedId === sourceTabId) return;
+      userMoved = true;
+    };
+    const onFocusChanged = (windowId) => {
+      if (typeof targetWindowId === "number" && windowId !== targetWindowId) userMoved = true;
+    };
+    const userStillRestoreTarget = async () => {
+      if (userMoved) return false;
+      if (typeof restoreTabId !== "number" || typeof targetWindowId !== "number") return true;
+      const activeTabs = (await chromeApi.tabs.query({ active: true, windowId: targetWindowId }).catch(() => [])) || [];
+      const activeId = activeTabs.find((t) => typeof t.id === "number")?.id;
+      return (
+        activeId === undefined || activeId === restoreTabId || activeId === tabId || activeId === sourceTabId
+      );
+    };
+    chromeApi.tabs.onActivated?.addListener(onActivated);
+    chromeApi.windows?.onFocusChanged?.addListener(onFocusChanged);
+    try {
+      // Immediately restore the user's previous active tab so the popup never steals focus.
+      if (popupTab && typeof openerTab?.windowId === "number" && popupTab.windowId !== openerTab.windowId) {
+        await chromeApi.tabs.move?.(tabId, { windowId: openerTab.windowId, index: -1 }).catch(() => {});
+        if (await userStillRestoreTarget()) {
+          await chromeApi.windows?.update?.(openerTab.windowId, { focused: true }).catch(() => {});
+        }
       }
-    }
+      if (typeof restoreTabId === "number" && (await userStillRestoreTarget())) {
+        await chromeApi.tabs.update(restoreTabId, { active: true }).catch(() => {});
+      }
 
-    onPopupAdoptedEvent({ openerTabId: sourceTabId, tabId, url });
-    return true;
+      const url = String(details.url || popupTab?.url || "");
+      await onAdoptPopup({ openerTabId: sourceTabId, tabId, url });
+
+      // Move the popup into the opener's group (or the shared agent group).
+      const preferredGroupId =
+        typeof openerTab?.groupId === "number" && openerTab.groupId !== TAB_GROUP_ID_NONE
+          ? openerTab.groupId
+          : undefined;
+      if (preferredGroupId !== undefined || getSettings().tabGroupMode !== "none") {
+        await addTabToAgentGroup(tabId, { preferredGroupId });
+      }
+
+      if (typeof restoreTabId === "number" && (await userStillRestoreTarget())) {
+        await chromeApi.tabs.update(restoreTabId, { active: true }).catch(() => {});
+        if (typeof targetWindowId === "number") {
+          await collapseAgentGroupInWindow(targetWindowId, restoreTabId);
+        }
+      }
+
+      onPopupAdoptedEvent({ openerTabId: sourceTabId, tabId, url });
+      return true;
+    } finally {
+      chromeApi.tabs.onActivated?.removeListener(onActivated);
+      chromeApi.windows?.onFocusChanged?.removeListener(onFocusChanged);
+    }
   }
 
   return {

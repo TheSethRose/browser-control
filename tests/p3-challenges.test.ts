@@ -808,7 +808,7 @@ describe("script: page.handoff(message, {timeout})", () => {
     expect(extCalls).toEqual([
       {
         op: "handoff_start",
-        params: { targetId: "extension:42", message: "Solve the CAPTCHA", handoffId: startedId },
+        params: { targetId: "extension:42", message: "Solve the CAPTCHA", handoffId: startedId, timeoutMs: 15_000 },
       },
     ]);
     expect(waitInputs).toHaveLength(1);

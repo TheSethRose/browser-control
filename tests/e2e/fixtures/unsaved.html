@@ -1,0 +1,15 @@
+<!doctype html><html><head><meta charset="utf-8"><title>E2E Unsaved</title></head>
+<body>
+<h1>E2E Unsaved</h1>
+<form id="f" onsubmit="return false">
+<p><label>Full name <input id="u-name" type="text"></label></p>
+<p><label>Notes <textarea id="u-notes"></textarea></label></p>
+</form>
+<script>
+window.__dirty = false;
+document.addEventListener("input", () => { window.__dirty = true; });
+addEventListener("beforeunload", (e) => {
+  if (window.__dirty) { e.preventDefault(); e.returnValue = ""; }
+});
+</script>
+</body></html>

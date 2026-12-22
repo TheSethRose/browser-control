@@ -2030,7 +2030,7 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
           const res = (await requestOnLink(
             resolved.link,
             "close_tab",
-            { tabId: resolved.tabId },
+            { tabId: resolved.tabId, ...(input["leave"] === true ? { leave: true } : {}) },
             timeoutMs ?? DEFAULT_REQ_TIMEOUT_MS,
           )) as { ok?: boolean; closed?: boolean };
           if (
@@ -2129,6 +2129,7 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
               url,
               until,
               ...(newWindow ? { newWindow: true } : {}),
+              ...(input["leave"] === true ? { leave: true } : {}),
               ...(keepOpen ? { keepOpen: true } : {}),
               ...(newTab ? { newTab: true } : {}),
               ...(sessionKey ? { sessionKey } : {}),

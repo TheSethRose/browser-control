@@ -10,6 +10,8 @@
 #                                     window; --keep-open keeps the tab past idle cleanup
 #                                     Without a targetId it reuses this agent session's last tab;
 #                                     --new-tab opens a new one. BROWSER_CONTROL_SESSION names the session
+#                                     --leave (nav and close) discards unsaved work on an agent tab
+#                                     instead of stopping with UNSAVED_WORK; never works on other tabs
 #   close [targetId]                  close an agent-opened extension tab (active tab if omitted)
 #   eval '<js>'                       run JavaScript, print its value ('-' reads stdin)
 #   call <op> ['<json>']              any operation, JSON in and out
@@ -394,7 +396,7 @@ find=""; within=""; max=""; until=""; xy=""; ref_flag=""; to=""; out_path=""
 wait_text=""; wait_selector=""; wait_url=""; timeout=""
 filter=""; limit=""; fields=""; concurrency=""; side=""; duration=""; kind=""; properties=""; site=""
 browser=""; viewport=""; color_scheme=""; ua=""; mobile=false; reduced_motion=false; offline=false; reset_flag=false
-max_time=""; new_window=""; keep_open=""; new_tab=""
+max_time=""; new_window=""; keep_open=""; new_tab=""; leave_flag=""
 no_paste=""; last=""; json_out=""
 params_list=(); where_list=()
 args=()
@@ -451,6 +453,9 @@ case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | ty
         [[ "$cmd" == nav ]] || fail INPUT_INVALID "unknown flag: $1 ($1 works only with nav)"
         case "$1" in --new-window) new_window=1 ;; --new-tab) new_tab=1 ;; *) keep_open=1 ;; esac
         shift ;;
+      --leave)
+        [[ "$cmd" == nav || "$cmd" == close ]] || fail INPUT_INVALID "unknown flag: $1 (--leave works only with nav and close)"
+        leave_flag=1; shift ;;
       --no-paste)
         [[ "$cmd" == type || "$cmd" == fill || "$cmd" == do ]] || fail INPUT_INVALID "unknown flag: $1 (--no-paste works only with type, fill and do)"
         no_paste=1; shift ;;
@@ -516,18 +521,20 @@ case "$cmd" in
     run POST "eval$(query "$(arg 1)")" "$(body "$(arg 0)")"
     ;;
   nav)
-    [[ -n "$(arg 0)" ]] || fail INPUT_INVALID "usage: browser-control-daemon nav <url> [targetId] [--snap] [--until load] [--new-window] [--new-tab] [--keep-open] [--fast]"
+    [[ -n "$(arg 0)" ]] || fail INPUT_INVALID "usage: browser-control-daemon nav <url> [targetId] [--snap] [--until load] [--new-window] [--new-tab] [--keep-open] [--leave] [--fast]"
     extra=""; [[ -z "$snap" ]] || extra="snap=1"
     [[ "$until" != "load" ]] || extra="${extra:+$extra&}until=load"
     [[ -z "$new_window" ]] || extra="${extra:+$extra&}new_window=1"
     [[ -z "$keep_open" ]] || extra="${extra:+$extra&}keep_open=1"
     [[ -z "$new_tab" ]] || extra="${extra:+$extra&}new_tab=1"
+    [[ -z "$leave_flag" ]] || extra="${extra:+$extra&}leave=1"
     [[ "$fast" != true ]] || extra="${extra:+$extra&}fast=1"
     run POST "nav$(query "$(arg 1)" "$extra")" "$(arg 0)"
     ;;
   tabs | ops) run GET "$cmd" ;;
   close)
-    run POST "close$(query "$(arg 0)")" ''
+    extra=""; [[ -z "$leave_flag" ]] || extra="leave=1"
+    run POST "close$(query "$(arg 0)" "$extra")" ''
     ;;
   snap)
     input='{"all":'"$all"',"ax":'"$ax"',"full":'"$full"

@@ -1193,6 +1193,10 @@ function makeBackgroundChrome(opts: {
   const commitListeners = new Set<(d: Commit) => void>();
   const replacedListeners = new Set<(d: { replacedTabId: number; tabId: number }) => void>();
   const updatedListeners = new Set<(id: number, info: Record<string, unknown>, tab?: unknown) => void>();
+  const alarmListeners = new Set<(alarm: { name: string }) => void>();
+  const alarmCreates: Array<{ name: string; opts: unknown }> = [];
+  const alarmClears: string[] = [];
+  const reloadCalls: Array<{ tabId: number; opts: unknown }> = [];
   const listenerSet = <F,>(set: Set<F>) => ({ addListener: (fn: F) => set.add(fn), removeListener: (fn: F) => set.delete(fn) });
   const debuggerEventListeners: Array<(source: { tabId: number }, method: string, params: unknown) => void> = [];
   const messageListeners: Array<
@@ -1230,7 +1234,16 @@ function makeBackgroundChrome(opts: {
       setBadgeBackgroundColor: async () => {},
       onClicked: { addListener: (fn: (tab: { id: number }) => void) => actionClickListeners.push(fn) },
     },
-    alarms: { create: () => {}, onAlarm: noopListener },
+    alarms: {
+      create: (name: string, opts: unknown) => {
+        alarmCreates.push({ name, opts });
+      },
+      clear: async (name: string) => {
+        alarmClears.push(name);
+        return true;
+      },
+      onAlarm: listenerSet(alarmListeners),
+    },
     notifications: { create: async () => {}, clear: async () => {}, onClicked: noopListener, onButtonClicked: noopListener },
     scripting: {
       executeScript: async (details: unknown) => {
@@ -1255,7 +1268,10 @@ function makeBackgroundChrome(opts: {
     },
     tabs: {
       ...fake.chrome.tabs,
-      onActivated: noopListener,
+      onActivated: fake.chrome.tabs.onActivated,
+      reload: async (tabId: number, opts: unknown) => {
+        reloadCalls.push({ tabId, opts });
+      },
       onUpdated: listenerSet(updatedListeners),
       onRemoved: noopListener,
       onReplaced: noopListener,
@@ -1289,6 +1305,12 @@ function makeBackgroundChrome(opts: {
     calls: fake.calls,
     cdpCalls,
     executeScriptCalls,
+    alarmCreates,
+    alarmClears,
+    reloadCalls,
+    emitAlarm: (name: string) => {
+      for (const fn of [...alarmListeners]) fn({ name });
+    },
     emitDebuggerEvent,
     sendRuntimeMessage,
     emitCommitted,
@@ -1307,9 +1329,19 @@ async function withBackgroundModule<T>(
   fn: (bg: {
     resolveBcNode: (tabId: number, refOrSelector: string, opts?: Record<string, unknown>) => Promise<Record<string, unknown>>;
     runBcSilent: (tabId: number, steps: unknown[], opts?: Record<string, unknown>) => Promise<unknown>;
-    handoffStart: (tabId: number, rawMessage?: string, rawHandoffId?: string) => Promise<Record<string, unknown>>;
-    closeTab: (tabId: number) => Promise<Record<string, unknown>>;
+    handoffStart: (
+      tabId: number,
+      rawMessage?: string,
+      rawHandoffId?: string,
+      approvalHost?: string,
+      handoffOpts?: Record<string, unknown>,
+    ) => Promise<Record<string, unknown>>;
+    handoffClear: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
+    completeHandoff: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
+    closeTab: (tabId: number, leave?: boolean) => Promise<Record<string, unknown>>;
+    reloadTab: (tabId: number, leave?: boolean, bypassCache?: boolean) => Promise<Record<string, unknown>>;
     agentTabs: Set<number>;
+    handoffTabs: Map<number, unknown>;
   }) => Promise<T>,
 ): Promise<T> {
   const prevChrome = (globalThis as Record<string, unknown>)["chrome"];
@@ -1318,9 +1350,19 @@ async function withBackgroundModule<T>(
     const bg = (await import(`../extension/background.js?${tag}`)) as {
       resolveBcNode: (tabId: number, refOrSelector: string, opts?: Record<string, unknown>) => Promise<Record<string, unknown>>;
       runBcSilent: (tabId: number, steps: unknown[], opts?: Record<string, unknown>) => Promise<unknown>;
-      handoffStart: (tabId: number, rawMessage?: string, rawHandoffId?: string) => Promise<Record<string, unknown>>;
-      closeTab: (tabId: number) => Promise<Record<string, unknown>>;
+      handoffStart: (
+        tabId: number,
+        rawMessage?: string,
+        rawHandoffId?: string,
+        approvalHost?: string,
+        handoffOpts?: Record<string, unknown>,
+      ) => Promise<Record<string, unknown>>;
+      handoffClear: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
+      completeHandoff: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
+      closeTab: (tabId: number, leave?: boolean) => Promise<Record<string, unknown>>;
+      reloadTab: (tabId: number, leave?: boolean, bypassCache?: boolean) => Promise<Record<string, unknown>>;
       agentTabs: Set<number>;
+      handoffTabs: Map<number, unknown>;
     };
     return await fn(bg);
   } finally {
@@ -2173,6 +2215,80 @@ describe("background.js resolveBcNode & runBcSilent review fixes (S1, S3, S6, S7
       expect(res).toEqual({ ok: true, closed: true });
       expect(env.calls.some((c) => c.api === "tabs.remove" && c.args[0] === 4)).toBe(true);
       expect(bg.agentTabs.has(4)).toBe(false);
+    });
+  });
+});
+
+describe("unsaved-work guard in background close/reload, and handoff expiry", () => {
+  const guardedExecuteScript = async (details: unknown) => {
+    const d = details as { func?: unknown };
+    if (typeof d?.func === "function" && d.func.name === "probeUnsavedInPage") {
+      return [{ result: { probed: true, guarded: true, reasons: ["unsaved-form-fields"], dirtyCount: 1 } }];
+    }
+    return [{ result: true }];
+  };
+
+  test("closeTab refuses a guarded agent tab without leave and never calls tabs.remove", async () => {
+    const env = makeBackgroundChrome({ executeScript: guardedExecuteScript });
+    await withBackgroundModule("unsaved-close-guard", env.fullChrome, async (bg) => {
+      bg.agentTabs.add(7);
+      await expect(bg.closeTab(7)).rejects.toThrow(/UNSAVED_WORK/);
+      expect(env.calls.some((c) => c.api === "tabs.remove")).toBe(false);
+      expect(bg.agentTabs.has(7)).toBe(true);
+    });
+  });
+
+  test("closeTab with leave closes a guarded agent tab", async () => {
+    const env = makeBackgroundChrome({ executeScript: guardedExecuteScript });
+    await withBackgroundModule("unsaved-close-leave", env.fullChrome, async (bg) => {
+      bg.agentTabs.add(7);
+      const res = await bg.closeTab(7, true);
+      expect(res).toEqual({ ok: true, closed: true });
+      expect(env.calls.some((c) => c.api === "tabs.remove" && c.args[0] === 7)).toBe(true);
+    });
+  });
+
+  test("reloadTab refuses a guarded tab and reloads a clean one", async () => {
+    const guarded = makeBackgroundChrome({ executeScript: guardedExecuteScript });
+    await withBackgroundModule("unsaved-reload-guard", guarded.fullChrome, async (bg) => {
+      bg.agentTabs.add(7);
+      await expect(bg.reloadTab(7)).rejects.toThrow(/UNSAVED_WORK/);
+      expect(guarded.reloadCalls).toEqual([]);
+    });
+
+    const clean = makeBackgroundChrome({});
+    await withBackgroundModule("unsaved-reload-clean", clean.fullChrome, async (bg) => {
+      bg.agentTabs.add(7);
+      await bg.reloadTab(7);
+      expect(clean.reloadCalls).toEqual([{ tabId: 7, opts: { bypassCache: false } }]);
+    });
+  });
+
+  test("handoff expiry alarm is scheduled, cleared on clear, and a late Continue afterwards does nothing", async () => {
+    const env = makeBackgroundChrome({});
+    await withBackgroundModule("handoff-expiry-alarm", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-1", undefined, { timeoutMs: 60_000 });
+      expect(bg.handoffTabs.has(7)).toBe(true);
+      expect(env.alarmCreates).toContainEqual({ name: "bc-handoff-expiry:7:handover-1", opts: { delayInMinutes: 1 } });
+
+      await bg.handoffClear(7, "handover-1");
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      expect(env.alarmClears).toContain("bc-handoff-expiry:7:handover-1");
+
+      // A Continue click that arrives after the clear must not resurrect anything.
+      expect(await bg.completeHandoff(7, "handover-1")).toEqual({ ok: true, completed: false });
+    });
+  });
+
+  test("handoff expiry alarm ends a handoff whose agent went away", async () => {
+    const env = makeBackgroundChrome({});
+    await withBackgroundModule("handoff-expiry-fire", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-2", undefined, { timeoutMs: 60_000 });
+      expect(bg.handoffTabs.has(7)).toBe(true);
+      env.emitAlarm("bc-handoff-expiry:7:handover-2");
+      await new Promise((r) => setTimeout(r, 30));
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      expect(await bg.completeHandoff(7, "handover-2")).toEqual({ ok: true, completed: false });
     });
   });
 });

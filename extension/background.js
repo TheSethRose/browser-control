@@ -23,6 +23,7 @@ import { DEFAULT_SETTINGS, SETTINGS_KEYS, normalizeSettings } from "./lib/settin
 import { closeFault, firstAgentTab, statusNotice } from "./lib/status-notice.js";
 import { createTabBusy } from "./lib/tab-busy.js";
 import { createTabCleanup } from "./lib/tab-cleanup.js";
+import { armLeaveDialogs, assertMayLeaveUnsaved } from "./lib/unsaved-guard.js";
 import { createWindowGroups, normalizeNavigateUrl } from "./lib/window-groups.js";
 
 const DEFAULT_PORT = 49222;
@@ -391,6 +392,7 @@ const tabCleanup = createTabCleanup({
   onPurgeTab: (tabId, { wasAgent, wasLent }) => {
     if (wasAgent || wasLent) saveTabSets().catch(() => {});
     const prevHandoff = handoffTabs.get(tabId);
+    clearHandoffExpiry(prevHandoff);
     handoffTabs.delete(tabId);
     if (prevHandoff?.notifId) {
       chrome.notifications?.clear?.(prevHandoff.notifId)?.catch?.(() => {});
@@ -421,14 +423,30 @@ function saveTabSets() {
 
 windowGroups.seedActiveTabs().catch(() => {});
 
-async function closeTabInternal(tabId, { onlyIf } = {}) {
+async function closeTabInternal(tabId, { onlyIf, leave = false } = {}) {
   if (onlyIf && !onlyIf()) return { closed: false };
-  await debuggerHub.detachTab(tabId);
-  // Handoff state is cleared by purge (onPurgeTab) only after a real close, so a handoff
-  // that starts while the detach is pending still vetoes an idle close.
-  const res = await tabCleanup.closeSafely(tabId, { onlyIf });
-  if (res.closed || !onlyIf) tabCleanup.purge(tabId);
-  return res;
+  // Probe before any detach: detaching first would leave a headed "Leave site?" box
+  // as the only thing deciding a background tab's fate.
+  try {
+    await assertMayLeaveUnsaved(chrome, { tabId, leave, action: "close", isAgentTab: (id) => agentTabs.has(id) });
+  } catch (err) {
+    if (err?.code === "UNSAVED_WORK" || err?.code === "REFUSED") return { closed: false, unsaved: true, error: err.message };
+    throw err;
+  }
+  if (onlyIf && !onlyIf()) return { closed: false };
+  let releaseLeave = null;
+  if (leave) releaseLeave = await armLeaveDialogs(debuggerHub, tabId);
+  else await debuggerHub.detachTab(tabId);
+  try {
+    // Handoff state is cleared by purge (onPurgeTab) only after a real close, so a handoff
+    // that starts while the detach is pending still vetoes an idle close.
+    const res = await tabCleanup.closeSafely(tabId, { onlyIf });
+    if (res.closed || !onlyIf) tabCleanup.purge(tabId);
+    return res;
+  } finally {
+    releaseLeave?.();
+    if (leave) await debuggerHub.detachTab(tabId).catch(() => {});
+  }
 }
 
 async function trackNewAgentTab(tabId, { keepOpen = false } = {}) {
@@ -471,8 +489,47 @@ async function sendHandoffOverlay(tabId, { message, origin, handoffId, approvalH
   }
 }
 
+function handoffAlarmName(tabId, handoffId) {
+  return `bc-handoff-expiry:${tabId}:${handoffId}`;
+}
+
+function clearHandoffExpiry(entry) {
+  if (!entry) return;
+  if (entry.expiryTimer) clearTimeout(entry.expiryTimer);
+  entry.expiryTimer = null;
+  if (entry.alarmName) {
+    try {
+      const cleared = chrome.alarms?.clear?.(entry.alarmName);
+      if (cleared && typeof cleared.catch === "function") cleared.catch(() => {});
+    } catch {
+      /* ignore */
+    }
+    entry.alarmName = null;
+  }
+}
+
+/**
+ * Bound a handoff even when the agent that asked for it is gone: a timer for the
+ * common case, plus a chrome alarm so the expiry still fires if this service worker
+ * was asleep when the timer would have run. Expiry goes through handoffClear, so a
+ * late Continue click afterwards finds no matching entry and does nothing.
+ */
+function scheduleHandoffExpiry(tabId, entry, timeoutMs) {
+  const ms = Number(timeoutMs);
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  entry.alarmName = handoffAlarmName(tabId, entry.handoffId);
+  try {
+    chrome.alarms?.create?.(entry.alarmName, { delayInMinutes: ms / 60_000 });
+  } catch {
+    /* the timer below still bounds the handoff while the worker is awake */
+  }
+  entry.expiryTimer = setTimeout(() => {
+    handoffClear(tabId, entry.handoffId).catch(() => {});
+  }, ms);
+}
+
 /** With `approvalHost` the card has Approve and Deny for payment fields on that site instead of Continue. */
-export async function handoffStart(tabId, rawMessage, rawHandoffId, approvalHost) {
+export async function handoffStart(tabId, rawMessage, rawHandoffId, approvalHost, handoffOpts = {}) {
   assertTabAllowed(tabId);
   if (handoffTabs.has(tabId)) {
     throw new Error(`HANDOFF_IN_PROGRESS: tab ${tabId} already has an active handoff`);
@@ -510,7 +567,9 @@ export async function handoffStart(tabId, rawMessage, rawHandoffId, approvalHost
     await windowGroups.expandGroupForTab(tabId);
     expanded = true;
     await sendHandoffOverlay(tabId, entry);
+    scheduleHandoffExpiry(tabId, entry, handoffOpts?.timeoutMs);
   } catch (err) {
+    clearHandoffExpiry(entry);
     if (handoffTabs.get(tabId) === entry) {
       handoffTabs.delete(tabId);
     }
@@ -548,6 +607,7 @@ export async function handoffClear(tabId, expectedHandoffId) {
   if (typeof expectedHandoffId !== "string" || expectedHandoffId === "" || current.handoffId !== expectedHandoffId) {
     return { ok: true, tabId, cleared: false };
   }
+  clearHandoffExpiry(current);
   handoffTabs.delete(tabId);
   if (chrome.notifications?.clear && current.notifId) {
     try {
@@ -575,9 +635,10 @@ async function approvalStart(tabId, params) {
     await pacingClient.request("approvePayment", host);
     return { ok: true, tabId, auto: true };
   }
-  const started = await handoffStart(tabId, `Let the agent fill in payment details on ${host} for 10 minutes?`, params.handoffId, host);
   const ms = Math.min(Math.max(Number(params.timeoutMs) || 90_000, 1_000), 600_000);
-  setTimeout(() => handoffClear(tabId, started.handoffId).catch(() => {}), ms + 5_000);
+  const started = await handoffStart(tabId, `Let the agent fill in payment details on ${host} for 10 minutes?`, params.handoffId, host, {
+    timeoutMs: ms + 5_000,
+  });
   return started;
 }
 
@@ -611,7 +672,7 @@ export async function completeHandoff(tabId, expectedHandoffId) {
   return { ok: true, completed: true, handoffId };
 }
 
-export async function closeTab(tabId) {
+export async function closeTab(tabId, leave = false) {
   await tabSetsReady;
   if (!Number.isInteger(tabId)) {
     throw new Error("INPUT_INVALID: tabId is required");
@@ -619,11 +680,31 @@ export async function closeTab(tabId) {
   if (!agentTabs.has(tabId)) {
     throw new Error(`REFUSED: tab ${tabId} wasn't opened by Browser Control. Browser Control only closes tabs it opened.`);
   }
-  const res = await closeTabInternal(tabId, { onlyIf: () => agentTabs.has(tabId) });
+  const res = await closeTabInternal(tabId, { onlyIf: () => agentTabs.has(tabId), leave });
+  if (res?.unsaved) throw new Error(res.error);
   if (res?.closed === false && !agentTabs.has(tabId)) {
     throw new Error(`REFUSED: tab ${tabId} wasn't opened by Browser Control. Browser Control only closes tabs it opened.`);
   }
   return { ok: true, closed: res?.closed !== false };
+}
+
+export async function reloadTab(tabId, leave = false, bypassCache = false) {
+  assertTabAllowed(tabId);
+  await assertMayLeaveUnsaved(chrome, { tabId, leave, action: "reload", isAgentTab: (id) => agentTabs.has(id) });
+  if (!leave) {
+    await chrome.tabs.reload(tabId, { bypassCache });
+    return { ok: true };
+  }
+  const releaseLeave = await armLeaveDialogs(debuggerHub, tabId);
+  try {
+    await chrome.tabs.reload(tabId, { bypassCache });
+    // Give the unload dialog a moment to reach the armed debugger handler.
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+  } finally {
+    releaseLeave();
+    await debuggerHub.detachTab(tabId).catch(() => {});
+  }
+  return { ok: true };
 }
 
 export { agentTabs, handoffTabs };
@@ -1267,10 +1348,11 @@ async function assertReusable(tabIdToCheck, opts) {
   throw err;
 }
 
-async function navigateTab(tabId, rawUrl, until, timeoutMs, opts = {}) {
+export async function navigateTab(tabId, rawUrl, until, timeoutMs, opts = {}) {
   const url = normalizeNavigateUrl(rawUrl);
   const wantDcl = until === "domcontentloaded";
   const createdNewTab = !tabId;
+  let releaseLeave = null;
 
   if (tabId) {
     assertTabAllowed(tabId);
@@ -1281,6 +1363,19 @@ async function navigateTab(tabId, rawUrl, until, timeoutMs, opts = {}) {
       await chrome.tabs.update(tabId, { url });
       const updated = await chrome.tabs.get(tabId).catch(() => null);
       return { tabId, loaded: true, url: updated?.url || url, title: updated?.title || "" };
+    }
+    // Any other navigation unloads the page: stop on unsaved work before Chrome can
+    // put a "Leave site?" box on this (possibly background) tab. A hash-only change
+    // does not unload, so it skips the probe.
+    const hashOnlyChange =
+      Boolean(existing?.url) && existing.url !== url && stripHash(existing.url) === stripHash(url);
+    if (existing && !hashOnlyChange) {
+      await assertMayLeaveUnsaved(chrome, {
+        tabId,
+        leave: opts.leave === true,
+        action: "navigate",
+        isAgentTab: (id) => agentTabs.has(id),
+      });
     }
   }
 
@@ -1357,6 +1452,11 @@ async function navigateTab(tabId, rawUrl, until, timeoutMs, opts = {}) {
         }
       }
     } else {
+      // Explicit leave: let the debugger accept a beforeunload dialog invisibly
+      // instead of Chrome showing it and bringing this tab forward. Armed before
+      // the freshness check so assertReusable still judges in the same tick as
+      // the update below.
+      if (opts.leave === true) releaseLeave = await armLeaveDialogs(debuggerHub, tid);
       await assertReusable(tid, opts);
       await chrome.tabs.update(tid, { url });
       if (!done) {
@@ -1368,6 +1468,8 @@ async function navigateTab(tabId, rawUrl, until, timeoutMs, opts = {}) {
     }
   } catch (err) {
     finish(false);
+    releaseLeave?.();
+    if (releaseLeave) await debuggerHub.detachTab(tid).catch(() => {});
     if (createdNewTab && typeof tid === "number") {
       await closeTabInternal(tid).catch(() => {});
     }
@@ -1375,6 +1477,10 @@ async function navigateTab(tabId, rawUrl, until, timeoutMs, opts = {}) {
   }
 
   const loaded = await loadedPromise;
+  if (releaseLeave) {
+    releaseLeave();
+    await debuggerHub.detachTab(tid).catch(() => {});
+  }
   const finalTab = typeof tid === "number" ? await chrome.tabs.get(tid).catch(() => null) : null;
   return {
     tabId: tid,
@@ -1440,13 +1546,11 @@ async function handleRequest(msg) {
     }
 
     case "close_tab": {
-      return await closeTab(tabId);
+      return await closeTab(tabId, params.leave === true);
     }
 
     case "reload": {
-      assertTabAllowed(tabId);
-      await chrome.tabs.reload(tabId, { bypassCache: params.bypassCache === true });
-      return { ok: true };
+      return await reloadTab(tabId, params.leave === true, params.bypassCache === true);
     }
 
     case "list_frames": {
@@ -1464,7 +1568,7 @@ async function handleRequest(msg) {
     }
 
     case "handoff_start": {
-      return await handoffStart(tabId, params.message, params.handoffId);
+      return await handoffStart(tabId, params.message, params.handoffId, undefined, { timeoutMs: params.timeoutMs });
     }
 
     case "approval_start": {
@@ -1482,7 +1586,7 @@ async function handleRequest(msg) {
       // reserve() takes the tab in one synchronous step, so two calls for one session can't share it.
       const reserved =
         tabId === undefined && sessionKey && !forceNew ? await sessionTabs.reserve(sessionKey) : undefined;
-      const baseOpts = { newWindow: params.newWindow === true, keepOpen: params.keepOpen === true };
+      const baseOpts = { newWindow: params.newWindow === true, keepOpen: params.keepOpen === true, leave: params.leave === true };
       let target = tabId ?? reserved;
       if (reserved !== undefined) tabCleanup.touchTab(reserved);
       const releaseBusy = tabBusy.hold(target);
@@ -2202,6 +2306,15 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     tabCleanup.runIdleSweep().catch(() => {});
     // Pushes keep the dot current; this catches requests that expired and daemons that never push.
     if (isAnyConnected()) pacingClient.request("summary").catch(() => {});
+    return;
+  }
+  // Handoff expiry: bc-handoff-expiry:<tabId>:<handoffId>
+  const parts = String(alarm.name || "").split(":");
+  if (parts[0] === "bc-handoff-expiry" && parts.length === 3) {
+    const tabId = Number(parts[1]);
+    const handoffId = parts.slice(2).join(":");
+    const entry = handoffTabs.get(tabId);
+    if (entry?.handoffId === handoffId) handoffClear(tabId, handoffId).catch(() => {});
   }
 });
 
