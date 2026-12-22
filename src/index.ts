@@ -16,11 +16,21 @@ import {
   CdpConnection,
   detectBrowsers,
   findBrowserPorts,
+  forgetOwnedCdpTarget,
+  isOwnedCdpTarget,
   type ConnectOptions,
   type PageTarget,
 } from "./session";
 import { createBackends } from "./backends/registry";
 import { backendOrder, route } from "./backends/router";
+import {
+  parseUnsavedProbe,
+  probeHref,
+  UNSAVED_PROBE_EXPRESSION,
+  unsavedRefusal,
+  withHandlerPresent,
+  type UnsavedProbe,
+} from "./unsaved";
 
 /** The connection operations act on. */
 let connection: CdpConnection | undefined;
@@ -141,6 +151,76 @@ async function eventSession(
   return target === undefined ? undefined : conn.ensureSession(target);
 }
 
+/**
+ * CDP unsaved-work probe: the shared expression, plus listener enumeration so an
+ * addEventListener-registered beforeunload handler counts as present even though
+ * the property check cannot see it. Best-effort: any failure keeps the base probe.
+ */
+async function probeUnsavedOnCdp(
+  conn: CdpConnection,
+  targetId: string | undefined,
+): Promise<{ probe: UnsavedProbe; value: unknown }> {
+  const probeEval = (await conn
+    .call("Runtime.evaluate", { expression: UNSAVED_PROBE_EXPRESSION, returnByValue: true }, { targetId })
+    .catch(() => undefined)) as { result?: { value?: unknown } } | undefined;
+  const value = probeEval?.result?.value;
+  const base = parseUnsavedProbe(value);
+  // Enumeration costs a debugger round-trip and can only change the outcome when
+  // editor content is present (handler presence alone never guards), so skip it
+  // on ordinary pages to keep the common probe to one evaluate.
+  if (!base.probed || base.handlerPresent || !base.editablePresent) return { probe: base, value };
+  try {
+    await conn.call("DOMDebugger.enable", {}, { targetId });
+    const winEval = (await conn.call(
+      "Runtime.evaluate",
+      { expression: "window", returnByValue: false },
+      { targetId },
+    )) as { result?: { objectId?: string } } | undefined;
+    const objectId = winEval?.result?.objectId;
+    if (!objectId) return { probe: base, value };
+    const listed = (await conn.call(
+      "DOMDebugger.getEventListeners",
+      { objectId, depth: 1 },
+      { targetId },
+    )) as { listeners?: Array<{ type?: unknown }> } | undefined;
+    if (listed?.listeners?.some((l) => l.type === "beforeunload")) {
+      return { probe: withHandlerPresent(base), value };
+    }
+  } catch {
+    /* enumeration is best-effort; the property result stands */
+  }
+  return { probe: base, value };
+}
+
+/**
+ * Watch for a beforeunload dialog the probe missed. Accept only ever happens when
+ * the caller passes accept=true (leave on an owned tab); anything else dismisses,
+ * which cancels the unload and keeps the unsaved work put. Returns how it ended.
+ */
+async function settleBeforeUnloadDialog(
+  conn: CdpConnection,
+  targetId: string | undefined,
+  sessionId: string | undefined,
+  accept: boolean,
+): Promise<"accepted" | "dismissed" | "none"> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const dialog = await conn.waitForEvent(
+      { method: "Page.javascriptDialogOpening", sessionId },
+      attempt === 0 ? 1_500 : 300,
+      true,
+    );
+    if (!dialog.found) return "none";
+    const params = dialog.event.params as { type?: unknown } | undefined;
+    if (params?.type !== "beforeunload") return "none";
+    await conn
+      .call("Page.handleJavaScriptDialog", { accept }, { targetId })
+      .catch(() => undefined);
+    if (!accept) return "dismissed";
+    // Accepted: the unload proceeds; a further dialog would be a second guard firing again.
+  }
+  return "accepted";
+}
+
 export const initialize: NonNullable<CapabilityModule["initialize"]> = async () => {
   artifactDir = resolveArtifactDir();
   await mkdir(artifactDir, { recursive: true }).catch(() => {
@@ -241,8 +321,44 @@ const cdpOperations: Record<string, OperationHandler> = {
     return { activeTargetId: null, activeSessionId: null };
   },
 
-  close_target: async () => {
-    throw new Error("INPUT_INVALID: close_target is only available on extension tabs; on cdp use execute_cdp with Target.closeTarget");
+  close_target: async (input) => {
+    const conn = getConnection();
+    const targetId = str(input["targetId"]) ?? conn.getActiveTargetId();
+    if (!targetId) {
+      throw new Error("INPUT_INVALID: close_target requires a target; list tabs and pass targetId");
+    }
+    const leave = input["leave"] === true;
+    const agentOwned = isOwnedCdpTarget(targetId);
+    await conn.call("Page.enable", {}, { targetId }).catch(() => undefined);
+    const sessionId = await eventSession(conn, targetId, undefined).catch(() => undefined);
+    const { probe } = await probeUnsavedOnCdp(conn, targetId);
+    const refusal = unsavedRefusal(probe, "close", leave, agentOwned);
+    if (refusal) throw new Error(refusal);
+    if (sessionId !== undefined) {
+      conn.readEvents({ method: "Page.javascriptDialogOpening", sessionId }, 0, true);
+    }
+    const closeCall = conn.call("Target.closeTarget", { targetId }).catch((err) => {
+      throw err;
+    });
+    // Same missed-dialog discipline as navigate: accept only leave on an owned tab.
+    // No handler and not guarded means no dialog can appear, so skip the watch.
+    const settled =
+      probe.handlerPresent || probe.guarded
+        ? await settleBeforeUnloadDialog(conn, targetId, sessionId, leave && agentOwned)
+        : "none";
+    if (settled === "dismissed") {
+      await closeCall.catch(() => undefined);
+      throw new Error(
+        leave && !agentOwned
+          ? `REFUSED: this page has unsaved changes (beforeunload dialog) and this tab was not opened through Browser Control; close cancelled. Leave that tab yourself if the work should be discarded.`
+          : `UNSAVED_WORK: this page has unsaved changes (beforeunload dialog); close cancelled. ` +
+              `Save the work on the page first, then retry, or rerun with leave:true (CLI: --leave) to discard it.`,
+      );
+    }
+    await closeCall;
+    forgetOwnedCdpTarget(targetId);
+    if (conn.getActiveTargetId() === targetId) conn.clearActive();
+    return { closed: true, targetId };
   },
 
   execute_cdp: async (input) => {
@@ -315,11 +431,25 @@ const cdpOperations: Record<string, OperationHandler> = {
     if (!url) throw new Error("INPUT_INVALID: url is required");
     const conn = getConnection();
     const targetId = str(input["targetId"]);
+    const leave = input["leave"] === true;
     await conn.call("Page.enable", {}, { targetId });
     const sessionId = await eventSession(conn, targetId, undefined);
     const until = str(input["until"]) ?? "load";
     if (until !== "load" && until !== "domcontentloaded") {
       throw new Error("INPUT_INVALID: until must be load or domcontentloaded");
+    }
+    // Unsaved-work probe before anything unloads: a guarded page stops here with a
+    // clear error instead of Chrome putting a "Leave site?" box on the tab. A
+    // hash-only change does not unload, so it skips the refusal. Leave discards
+    // only on tabs created through this connection (see session.ts ownership).
+    const agentOwned = isOwnedCdpTarget(targetId ?? conn.getActiveTargetId());
+    const { probe, value: probeValue } = await probeUnsavedOnCdp(conn, targetId);
+    const stripHash = (u: string) => u.split("#")[0];
+    const href = probeHref(probeValue);
+    const hashOnlyChange = href !== "" && href !== url && stripHash(href) === stripHash(url);
+    if (!hashOnlyChange) {
+      const refusal = unsavedRefusal(probe, "navigate away from", leave, agentOwned);
+      if (refusal) throw new Error(refusal);
     }
     const loadEvent = {
       method: until === "load" ? "Page.loadEventFired" : "Page.domContentEventFired",
@@ -327,12 +457,28 @@ const cdpOperations: Record<string, OperationHandler> = {
     };
     // Drop stale load events so only this navigation's can match.
     conn.readEvents(loadEvent, 0, true);
+    conn.readEvents({ method: "Page.javascriptDialogOpening", sessionId }, 0, true);
     const nav = (await conn.call("Page.navigate", { url }, { targetId })) as {
       frameId?: string;
       loaderId?: string;
       errorText?: string;
     };
     if (nav.errorText) throw new Error(`NAVIGATION_FAILED: ${nav.errorText} (${url})`);
+    // A beforeunload dialog the probe missed (JS-only dirty state): accept it
+    // invisibly through CDP only for leave on an owned tab; otherwise dismiss it
+    // so the navigation cancels and the unsaved work stays put.
+    if (!hashOnlyChange && (probe.handlerPresent || probe.guarded)) {
+      const acceptLeave = leave && agentOwned;
+      const settled = await settleBeforeUnloadDialog(conn, targetId, sessionId, acceptLeave);
+      if (settled === "dismissed") {
+        throw new Error(
+          leave && !agentOwned
+            ? `REFUSED: this page has unsaved changes (beforeunload dialog) and this tab was not opened through Browser Control; navigation cancelled. Leave that tab yourself if the work should be discarded.`
+            : `UNSAVED_WORK: this page has unsaved changes (beforeunload dialog); navigation cancelled. ` +
+                `Save the work on the page first, then retry, or rerun with leave:true (CLI: --leave) to discard it.`,
+        );
+      }
+    }
     // No loaderId means a same-document navigation: no load event will fire.
     const loaded =
       !nav.loaderId ||

@@ -36,6 +36,7 @@ import {
   type ChallengeProbe,
 } from "./challenges";
 import { inspectIssues, inspectPerf, inspectStyles } from "./devtools";
+import { unsavedRefusal, type UnsavedProbe } from "./unsaved";
 import {
   buildFlow,
   fillFlowUrl,
@@ -378,6 +379,11 @@ export function createPageHelperHandler(
   const now = options.now ?? (() => Date.now());
   /** The running command's site pacing; a careful site forces natural pacing whatever the call or switch says. */
   const paceStore = new AsyncLocalStorage<{ host: string; level: PaceLevel; lastHost?: string }>();
+  /**
+   * The outer client's abort signal, so nested calls (script's page.handoff) inherit
+   * it: a killed client must clear its handoff however it was started.
+   */
+  const clientSignalStore = new AsyncLocalStorage<AbortSignal>();
   const careful = (): boolean => paceStore.getStore()?.level === "careful";
   /** `_natural` is the wrapper caller's resolved on/off switch, so status and dispatch agree. */
   const isNatural = (input: Json): boolean =>
@@ -2722,6 +2728,7 @@ export function createPageHelperHandler(
     input: Json,
     targetId: string | undefined,
     resolved: ResolvedTarget,
+    clientSignal?: AbortSignal,
   ): Promise<InvokeResult> {
     const extTarget = extensionTabOf(targetId) !== undefined ? targetId : resolved.extensionTarget;
     const extTabId = extensionTabOf(extTarget);
@@ -2749,7 +2756,10 @@ export function createPageHelperHandler(
       options.extensionRequest ??
       ((globalThis as Record<symbol, unknown>)[EXTENSION_REQUEST_SYMBOL] as ExtensionRequestFn | undefined);
 
-    const callExtensionHandoff = async (op: "handoff_start" | "handoff_clear", params: Json): Promise<InvokeResult> => {
+    const callExtensionHandoff = async (
+      op: "handoff_start" | "handoff_clear" | "handoff_expire",
+      params: Json,
+    ): Promise<InvokeResult> => {
       if (!extRequest) {
         const msg = extOnly
           ? extensionOnlyMessage("handoff requires the browser-control extension relay")
@@ -2776,26 +2786,47 @@ export function createPageHelperHandler(
 
     const handoffId = randomUUID();
     activeHandoffs.set(extTabId, handoffId);
+    let onClientAbort: (() => void) | undefined;
 
     try {
       // Drop any stale handoff completion events for this tab before showing the overlay.
       await invoke("read_events", { method: "bc.handoffDone", targetId: extTarget, clear: true }).catch(() => {});
 
-      const started = await callExtensionHandoff("handoff_start", { message, handoffId });
+      const started = await callExtensionHandoff("handoff_start", { message, handoffId, timeoutMs });
       if (!started.ok) return started;
+
+      // If the caller dies (killed agent, closed terminal), end the handoff now
+      // instead of leaving it waiting in the extension for a Continue click that
+      // would complete a handoff nobody is waiting on any more. Clearing by id
+      // makes a late Continue a no-op in the extension.
+      const clientGone = clientSignal
+        ? new Promise<never>((_resolve, reject) => {
+            onClientAbort = () => reject(new Error("HANDOFF_ABORTED"));
+            if (clientSignal.aborted) onClientAbort();
+            else clientSignal.addEventListener("abort", onClientAbort, { once: true });
+          })
+        : undefined;
 
       const deadline = Date.now() + timeoutMs;
       while (true) {
         const remainingMs = Math.max(1, deadline - Date.now());
-        const waited = await invoke("wait_for_event", {
+        const waitCall = invoke("wait_for_event", {
           method: "bc.handoffDone",
           targetId: extTarget,
           match: { handoffId },
           timeoutMs: remainingMs,
           consumeBuffer: true,
         });
+        let waited: Awaited<ReturnType<Invoker>>;
+        try {
+          waited = clientGone ? await Promise.race([waitCall, clientGone]) : await waitCall;
+        } catch {
+          // Client gone is an ending, not a completion: expire without any restore.
+          await callExtensionHandoff("handoff_expire", { handoffId }).catch(() => {});
+          return failure("EXECUTION_FAILED", "HANDOFF_ABORTED: the waiting client went away; handoff ended");
+        }
         if (!waited.ok) {
-          await callExtensionHandoff("handoff_clear", { handoffId }).catch(() => {});
+          await callExtensionHandoff("handoff_expire", { handoffId }).catch(() => {});
           return waited;
         }
 
@@ -2811,10 +2842,12 @@ export function createPageHelperHandler(
         break;
       }
 
-      await callExtensionHandoff("handoff_clear", { handoffId }).catch(() => {});
+      // Deadline reached: a timeout is not a completion, so expire without restoring.
+      await callExtensionHandoff("handoff_expire", { handoffId }).catch(() => {});
       const secs = Math.max(1, Math.round(timeoutMs / 1000));
       return failure("EXECUTION_FAILED", `HANDOFF_TIMEOUT: handoff timed out after ${secs}s`);
     } finally {
+      if (onClientAbort && clientSignal) clientSignal.removeEventListener("abort", onClientAbort);
       if (activeHandoffs.get(extTabId) === handoffId) {
         activeHandoffs.delete(extTabId);
       }
@@ -3135,14 +3168,23 @@ export function createPageHelperHandler(
     return result;
   }
 
-  async function handlePage(action: string, input: Json, rawTargetId?: string): Promise<InvokeResult> {
+  async function handlePage(
+    action: string,
+    input: Json,
+    rawTargetId?: string,
+    clientSignal?: AbortSignal,
+  ): Promise<InvokeResult> {
+    if (clientSignal && clientSignalStore.getStore() !== clientSignal) {
+      return clientSignalStore.run(clientSignal, () => handlePage(action, input, rawTargetId, undefined));
+    }
+    const effectiveSignal = clientSignal ?? clientSignalStore.getStore();
     const resolved = await resolveTargetBackend(rawTargetId);
     const { extensionTarget, cdpTarget } = resolved;
     if (rawTargetId === undefined) implicitCdpTarget = cdpTarget;
     const targetId = rawTargetId ?? extensionTarget;
     const file = options.pacingFile;
     // A nested command (nav --snap, recipe run) runs inside its caller's pacing.
-    if (!file || action === "pace" || paceStore.getStore()) return runPageAction(action, input, rawTargetId, resolved, targetId);
+    if (!file || action === "pace" || paceStore.getStore()) return runPageAction(action, input, rawTargetId, resolved, targetId, effectiveSignal);
     const state = loadPacing(file);
     let host = action === "nav" ? hostOf(String(input["url"] ?? "")) : (siteByTab.get(tabKeyOf(targetId)) ?? "");
     if (host === "" && action !== "nav" && hasCarefulHost(state, now())) {
@@ -3154,7 +3196,7 @@ export function createPageHelperHandler(
     const paced: Json =
       level === "fast" && input["natural"] !== true ? { ...input, fast: true } : fastIgnored ? { ...input, fast: undefined } : input;
     const ctx: { host: string; level: PaceLevel; lastHost?: string } = { host, level };
-    const res = await paceStore.run(ctx, () => runPageAction(action, paced, rawTargetId, resolved, targetId));
+    const res = await paceStore.run(ctx, () => runPageAction(action, paced, rawTargetId, resolved, targetId, effectiveSignal));
     return withPacing(res, ctx.lastHost || host, fastIgnored, file, targetId);
   }
 
@@ -3247,6 +3289,7 @@ export function createPageHelperHandler(
     rawTargetId: string | undefined,
     resolved: Awaited<ReturnType<typeof resolveTargetBackend>>,
     targetId: string | undefined,
+    clientSignal?: AbortSignal,
   ): Promise<InvokeResult> {
     const { cdpTarget } = resolved;
     const quiet = input["quiet"] === true;
@@ -3369,7 +3412,7 @@ export function createPageHelperHandler(
         return runEmulate(input, targetId, cdpTarget);
 
       case "handoff":
-        return runHandoff(input, targetId, resolved);
+        return runHandoff(input, targetId, resolved, clientSignal);
 
       case "solve_captcha": {
         const verify = input["verify"] === true;
@@ -3776,6 +3819,43 @@ export function createPageHelperHandler(
         // A session nav picks its tab inside the backend, so the session keys its own pagination clock;
         // a forced new tab has no previous page to paginate from.
         const paceKey = navTarget === undefined && sessionKey ? `session:${sessionKey}` : navTarget;
+        // Unsaved-work probe and leave arming run before the pacing clock starts:
+        // they are navigation setup, not dispatch, so their latency must not eat
+        // the measured dwell or pagination gaps. The backend skips its own probe
+        // when probed:true arrives; direct navigate calls still probe there.
+        let probedByRunner = false;
+        let preArmed = false;
+        let extRequestNav: ExtensionRequestFn | undefined;
+        if (!forceNewTab && input["newWindow"] !== true && navTarget && extensionTabOf(navTarget) !== undefined) {
+          extRequestNav =
+            options.extensionRequest ??
+            ((globalThis as Record<symbol, unknown>)[EXTENSION_REQUEST_SYMBOL] as ExtensionRequestFn | undefined);
+          if (extRequestNav) {
+            const pre = (await extRequestNav("probe_unsaved", { targetId: navTarget }).catch(() => undefined)) as
+              | { probe?: UnsavedProbe; agentOwned?: unknown }
+              | undefined;
+            const preProbe = pre?.probe;
+            if (preProbe && typeof preProbe === "object" && preProbe.probed === true) {
+              probedByRunner = true;
+              const stripHashNav = (u: string) => u.split("#")[0];
+              const href = typeof preProbe.href === "string" ? preProbe.href : "";
+              const hashOnly = href !== "" && href !== url && stripHashNav(href) === stripHashNav(url);
+              if (!hashOnly) {
+                const leaveNav = input["leave"] === true;
+                const refusal = unsavedRefusal(preProbe, "navigate away from", leaveNav, pre?.agentOwned === true);
+                if (refusal) return failure("EXECUTION_FAILED", refusal);
+                if (leaveNav && pre?.agentOwned === true && (preProbe.handlerPresent || preProbe.guarded)) {
+                  try {
+                    await extRequestNav("arm_leave", { targetId: navTarget });
+                    preArmed = true;
+                  } catch (err) {
+                    return failure("EXECUTION_FAILED", (err as Error).message);
+                  }
+                }
+              }
+            }
+          }
+        }
         // Every nav start is spaced daemon-wide first, a forced new tab included.
         await paceNavStart(paced);
         // Pagination belongs to nav, so the minimum gap lands between the two navigations.
@@ -3796,10 +3876,18 @@ export function createPageHelperHandler(
           until,
           ...(navTarget ? { targetId: navTarget } : {}),
           ...(input["newWindow"] === true ? { newWindow: true } : {}),
+          ...(input["leave"] === true ? { leave: true } : {}),
+          ...(probedByRunner ? { probed: true } : {}),
+          ...(preArmed ? { preArmed: true } : {}),
           ...(input["keepOpen"] === true ? { keepOpen: true } : {}),
           ...(forceNewTab ? { newTab: true } : {}),
           ...(sessionKey ? { sessionKey } : {}),
         }));
+        // The backend disarms a consumed pre-arm itself; this covers error paths
+        // that never reached it. No-op when already disarmed.
+        if (preArmed && extRequestNav && navTarget) {
+          await extRequestNav("disarm_leave", { targetId: navTarget }).catch(() => undefined);
+        }
         if (!nav.ok) return nav;
         const data = nav.data as Json;
         const tab = typeof data["targetId"] === "string" ? (data["targetId"] as string) : targetId;
@@ -3967,11 +4055,16 @@ export function createPageHelperHandler(
     invoke("evaluate", { expression, ...(tid ? { targetId: tid } : {}) }),
   );
 
-  const handlePageWithRemedies = async (action: string, input: Json, targetId?: string): Promise<InvokeResult> => {
+  const handlePageWithRemedies = async (
+    action: string,
+    input: Json,
+    targetId?: string,
+    clientSignal?: AbortSignal,
+  ): Promise<InvokeResult> => {
     // One receipt per command: a `do` or a hover-then-click may shorten several paths, and the caller hears it once.
     shortPathAckMs = undefined;
     // One command, one fallback notice, however many of its operations fell back to remote debugging.
-    const { value, notice } = await runWithFallbackNotice(() => handlePage(action, input, targetId));
+    const { value, notice } = await runWithFallbackNotice(() => handlePage(action, input, targetId, clientSignal));
     const res = value.ok ? value : failure(value.error.code, withRemedy(value.error.message));
     return withFallback(withShortPath(res), notice);
   };

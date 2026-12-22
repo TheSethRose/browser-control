@@ -113,6 +113,31 @@ export function isBlockedCdpMethod(method: string): boolean {
   return method === "Browser.close" || /^[A-Za-z0-9_]+\.crash/i.test(method);
 }
 
+/**
+ * Targets this process created through Target.createTarget. The CDP backend has no
+ * session-tab registry like the extension does, so "Browser Control opened this tab"
+ * on CDP conservatively means exactly this set: anything not in it (pre-existing
+ * tabs, tabs from before a daemon restart) counts as the user's tab. Target ids are
+ * per-browser GUIDs, so one process-wide set is enough for the daemon's lifetime.
+ */
+const ownedCdpTargets = new Set<string>();
+
+export function isOwnedCdpTarget(targetId: string | undefined): boolean {
+  return targetId !== undefined && ownedCdpTargets.has(targetId);
+}
+
+export function recordOwnedCdpTarget(targetId: string): void {
+  ownedCdpTargets.add(targetId);
+}
+
+export function forgetOwnedCdpTarget(targetId: string | undefined): void {
+  if (targetId !== undefined) ownedCdpTargets.delete(targetId);
+}
+
+export function clearOwnedCdpTargets(): void {
+  ownedCdpTargets.clear();
+}
+
 /** Parse both lines of DevToolsActivePort (port, then WS path). */
 export function parseDevToolsActivePort(text: string): { port: number; path: string } | undefined {
   const [portLine, pathLine] = text.trim().split(/\r?\n/);
@@ -527,6 +552,7 @@ export class CdpConnection {
     this.crashedTargets.clear();
     this.isolatedContextByTarget.clear();
     this.inspectorEnabledTargets.clear();
+    clearOwnedCdpTargets();
     this.events.clear();
     try {
       ws?.close();
@@ -650,7 +676,14 @@ export class CdpConnection {
     if (!this.isConnected()) throw new Error("NOT_CONNECTED: call connect_browser first");
     const timeoutMs = opts.timeoutMs ?? this.callTimeoutMs;
     if (opts.sessionId !== undefined || isBrowserLevelMethod(method)) {
-      return this.send(method, params, opts.sessionId, timeoutMs);
+      const result = await this.send(method, params, opts.sessionId, timeoutMs);
+      if (method === "Target.createTarget") {
+        const createdId = (result as { targetId?: unknown } | undefined)?.targetId;
+        if (typeof createdId === "string" && createdId !== "") recordOwnedCdpTarget(createdId);
+      } else if (method === "Target.closeTarget") {
+        forgetOwnedCdpTarget((params as { targetId?: unknown } | undefined)?.targetId as string | undefined);
+      }
+      return result;
     }
     const targetId = opts.targetId ?? this.activeTargetId;
     if (targetId === undefined) {

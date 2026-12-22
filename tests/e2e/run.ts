@@ -383,6 +383,7 @@ async function main(): Promise<number> {
         const path = new URL(req.url).pathname;
         navLog.push({ path, t: Date.now() });
         if (path === "/form") return new Response(read("form.html"), html);
+        if (path === "/unsaved") return new Response(read("unsaved.html"), html);
         if (path === "/busy") return new Response("<!doctype html><title>E2E Busy</title><p>busy page</p>", html);
         // Keeps the form page loading for 3 s after DOMContentLoaded, as slow trackers do on real sites.
         if (path === "/slow.png") return sleep(3000).then(() => new Response(PIXEL, { headers: { "content-type": "image/png" } }));
@@ -487,7 +488,7 @@ async function main(): Promise<number> {
       fillMs.push(Date.now() - t0);
       const got = await evalJs(readBack);
       record(`natural-fill-fresh-${run}`, formTab !== "" && !/FAILED|STOPPED/.test(out) && got.includes(want), `${got} :: ${out}`);
-      if (formTab) await bc(["close", formTab]);
+      if (formTab) await bc(["close", "--leave", formTab]); // filled form: cleanup discards it on purpose
       if (`natural-fill-${run}` === lastFill) console.log(`TIMING natural-fill-fresh ms=${fillMs.join(",")}`);
     };
 
@@ -651,7 +652,7 @@ async function main(): Promise<number> {
           ["modal-over-card", "?at=over-card&modal=1"],
         ] as const) {
           const url = `${base}/login${query}`;
-          await bc(["nav", url]);
+          await bc(["nav", url, "--leave"]); // previous page may hold typed/filled residue by design
           const pending = bc(["handoff", `E2E password manager ${name}`, "--timeout", "30"], 60_000);
           await onPage(devtools, url, async ({ evaluate, click }) => {
             const state = () => evaluate("__menuState()");
@@ -702,7 +703,7 @@ async function main(): Promise<number> {
           const done = await pending;
           record(`handoff-pm-${name}-done`, /handoff: done/.test(done), done);
         }
-        await check("handoff-pm-tab-usable", ["nav", `${base}/`], /E2E Fixture/);
+        await check("handoff-pm-tab-usable", ["nav", `${base}/`, "--leave"], /E2E Fixture/);
       },
       "restricted-page": async () => {
         // Restricted chrome:// page refuses with EXTENSION_ONLY and never connects to CDP.
@@ -744,6 +745,33 @@ async function main(): Promise<number> {
           tabsAfterClose === tabsBeforeClose - 1 && openedId !== "" && !tabsAfterCloseList.includes(openedId),
           `before=${tabsBeforeClose} after=${tabsAfterClose} id=${openedId}`,
         );
+      },
+      "unsaved-nav": async () => {
+        // A half-filled form stops nav and close with UNSAVED_WORK (no Leave-site box,
+        // no navigation); --leave discards on agent-opened tabs only.
+        const tabOf = (out: string) => /"targetId":"(extension:[^"]+)"/.exec(out)?.[1] ?? "";
+        await bc(["call", "clear_target"]);
+        const openOut = await bc(["nav", `${base}/unsaved`, "--new-tab"]);
+        const tab = tabOf(openOut);
+        record("unsaved-tab-opened", tab !== "", openOut);
+        await check("unsaved-type", ["type", "Full name", "Ada"], /delivered|typed/);
+        const refused = await bc(["nav", `${base}/`, tab]);
+        record("unsaved-nav-refused", /UNSAVED_WORK/.test(refused), refused);
+        const stayed = await evalJs("location.pathname + ' ' + document.getElementById('u-name').value");
+        record("unsaved-nav-stayed", stayed.includes("/unsaved Ada"), stayed);
+        const left = await bc(["nav", `${base}/`, "--leave", tab]);
+        record("unsaved-nav-leave", /E2E Fixture/.test(left), left);
+        if (tab) await bc(["close", tab]);
+
+        const open2 = await bc(["nav", `${base}/unsaved`, "--new-tab"]);
+        const tab2 = tabOf(open2);
+        await bc(["type", "Full name", "Ada"]);
+        const refusedClose = await bc(["close", tab2]);
+        record("unsaved-close-refused", /UNSAVED_WORK/.test(refusedClose), refusedClose);
+        const tabsAfterRefused = await bc(["tabs"]);
+        record("unsaved-close-stayed", tab2 !== "" && tabsAfterRefused.includes(tab2), tabsAfterRefused);
+        const leftClose = await bc(["close", "--leave", tab2]);
+        record("unsaved-close-leave", /closed/.test(leftClose), leftClose);
       },
       "session-reuse": async () => {
         // Session reuse: one session's tab-less navs share a tab; another session or --new-tab gets its own.
@@ -790,7 +818,7 @@ async function main(): Promise<number> {
         );
         const timingOut = await bc(["timing", "--last", "5"]);
         record("timing-log", /# timing: \d+ commands?/.test(timingOut) && /typing/.test(timingOut), timingOut);
-        if (longTab) await bc(["close", longTab]);
+        if (longTab) await bc(["close", "--leave", longTab]); // 600 typed chars: cleanup discards on purpose
       },
       "payment-approval": async () => {
         // Payment fields stay empty until the user answers the card on the page or in the popup; then they fill, unread.
@@ -1004,7 +1032,7 @@ async function main(): Promise<number> {
         const recipeRead = "[document.getElementById('f-name').value, document.getElementById('f-country').value, String(document.getElementById('f-terms').checked)].join('|')";
         const got = await evalJs(recipeRead);
         record("recipe-run-values", got.includes("Grace Hopper|ca|true") && !/FAILED|STOPPED/.test(ran), `${got} :: ${ran}`);
-        await bc(["nav", `${base}/form`, recipeTab]);
+        await bc(["nav", `${base}/form`, "--leave", recipeTab]); // reload discards the run's typed values on purpose
         await evalJs("document.getElementById('f-terms').parentElement.lastChild.textContent = ' Agree'; 1");
         await check("recipe-changed-not-offered", ["snap"], /^(?![\s\S]*# recipe:)/);
         await check("recipe-mismatch", ["recipe", "run", "e2e-signup", "--param", "who=Nobody"], /RECIPE_MISMATCH: .*missing: checkbox \\?"Accept terms/);

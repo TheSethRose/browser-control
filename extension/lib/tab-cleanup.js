@@ -51,7 +51,9 @@ export async function leaveLastWindowOpen(tab, chromeApi = globalThis.chrome) {
   if (normalWindows.length === 1 && normalWindows[0].id === tab.windowId) {
     const tabsInWin = normalWindows[0].tabs || [];
     if (tabsInWin.length <= 1) {
-      await chromeApi.tabs.create({ windowId: tab.windowId, url: "about:blank", active: true });
+      // Inactive on purpose: the replacement must not pull the user anywhere. Chrome
+      // activates it itself once it is the window's only tab.
+      await chromeApi.tabs.create({ windowId: tab.windowId, url: "about:blank", active: false });
       return { created: "tab" };
     }
   } else if (normalWindows.length === 0 && allWindows.length === 1 && allWindows[0].id === tab.windowId) {

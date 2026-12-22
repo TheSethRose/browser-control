@@ -1193,6 +1193,10 @@ function makeBackgroundChrome(opts: {
   const commitListeners = new Set<(d: Commit) => void>();
   const replacedListeners = new Set<(d: { replacedTabId: number; tabId: number }) => void>();
   const updatedListeners = new Set<(id: number, info: Record<string, unknown>, tab?: unknown) => void>();
+  const alarmListeners = new Set<(alarm: { name: string }) => void>();
+  const alarmCreates: Array<{ name: string; opts: unknown }> = [];
+  const alarmClears: string[] = [];
+  const reloadCalls: Array<{ tabId: number; opts: unknown }> = [];
   const listenerSet = <F,>(set: Set<F>) => ({ addListener: (fn: F) => set.add(fn), removeListener: (fn: F) => set.delete(fn) });
   const debuggerEventListeners: Array<(source: { tabId: number }, method: string, params: unknown) => void> = [];
   const messageListeners: Array<
@@ -1230,7 +1234,16 @@ function makeBackgroundChrome(opts: {
       setBadgeBackgroundColor: async () => {},
       onClicked: { addListener: (fn: (tab: { id: number }) => void) => actionClickListeners.push(fn) },
     },
-    alarms: { create: () => {}, onAlarm: noopListener },
+    alarms: {
+      create: (name: string, opts: unknown) => {
+        alarmCreates.push({ name, opts });
+      },
+      clear: async (name: string) => {
+        alarmClears.push(name);
+        return true;
+      },
+      onAlarm: listenerSet(alarmListeners),
+    },
     notifications: { create: async () => {}, clear: async () => {}, onClicked: noopListener, onButtonClicked: noopListener },
     scripting: {
       executeScript: async (details: unknown) => {
@@ -1255,7 +1268,10 @@ function makeBackgroundChrome(opts: {
     },
     tabs: {
       ...fake.chrome.tabs,
-      onActivated: noopListener,
+      onActivated: fake.chrome.tabs.onActivated,
+      reload: async (tabId: number, opts: unknown) => {
+        reloadCalls.push({ tabId, opts });
+      },
       onUpdated: listenerSet(updatedListeners),
       onRemoved: noopListener,
       onReplaced: noopListener,
@@ -1289,6 +1305,12 @@ function makeBackgroundChrome(opts: {
     calls: fake.calls,
     cdpCalls,
     executeScriptCalls,
+    alarmCreates,
+    alarmClears,
+    reloadCalls,
+    emitAlarm: (name: string) => {
+      for (const fn of [...alarmListeners]) fn({ name });
+    },
     emitDebuggerEvent,
     sendRuntimeMessage,
     emitCommitted,
@@ -1307,9 +1329,20 @@ async function withBackgroundModule<T>(
   fn: (bg: {
     resolveBcNode: (tabId: number, refOrSelector: string, opts?: Record<string, unknown>) => Promise<Record<string, unknown>>;
     runBcSilent: (tabId: number, steps: unknown[], opts?: Record<string, unknown>) => Promise<unknown>;
-    handoffStart: (tabId: number, rawMessage?: string, rawHandoffId?: string) => Promise<Record<string, unknown>>;
-    closeTab: (tabId: number) => Promise<Record<string, unknown>>;
+    handoffStart: (
+      tabId: number,
+      rawMessage?: string,
+      rawHandoffId?: string,
+      approvalHost?: string,
+      handoffOpts?: Record<string, unknown>,
+    ) => Promise<Record<string, unknown>>;
+    handoffClear: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
+    completeHandoff: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
+    restoreHandoffs: () => Promise<void>;
+    closeTab: (tabId: number, leave?: boolean) => Promise<Record<string, unknown>>;
+    reloadTab: (tabId: number, leave?: boolean, bypassCache?: boolean) => Promise<Record<string, unknown>>;
     agentTabs: Set<number>;
+    handoffTabs: Map<number, unknown>;
   }) => Promise<T>,
 ): Promise<T> {
   const prevChrome = (globalThis as Record<string, unknown>)["chrome"];
@@ -1318,9 +1351,20 @@ async function withBackgroundModule<T>(
     const bg = (await import(`../extension/background.js?${tag}`)) as {
       resolveBcNode: (tabId: number, refOrSelector: string, opts?: Record<string, unknown>) => Promise<Record<string, unknown>>;
       runBcSilent: (tabId: number, steps: unknown[], opts?: Record<string, unknown>) => Promise<unknown>;
-      handoffStart: (tabId: number, rawMessage?: string, rawHandoffId?: string) => Promise<Record<string, unknown>>;
-      closeTab: (tabId: number) => Promise<Record<string, unknown>>;
+      handoffStart: (
+        tabId: number,
+        rawMessage?: string,
+        rawHandoffId?: string,
+        approvalHost?: string,
+        handoffOpts?: Record<string, unknown>,
+      ) => Promise<Record<string, unknown>>;
+      handoffClear: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
+      completeHandoff: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
+      restoreHandoffs: () => Promise<void>;
+      closeTab: (tabId: number, leave?: boolean) => Promise<Record<string, unknown>>;
+      reloadTab: (tabId: number, leave?: boolean, bypassCache?: boolean) => Promise<Record<string, unknown>>;
       agentTabs: Set<number>;
+      handoffTabs: Map<number, unknown>;
     };
     return await fn(bg);
   } finally {
@@ -2173,6 +2217,174 @@ describe("background.js resolveBcNode & runBcSilent review fixes (S1, S3, S6, S7
       expect(res).toEqual({ ok: true, closed: true });
       expect(env.calls.some((c) => c.api === "tabs.remove" && c.args[0] === 4)).toBe(true);
       expect(bg.agentTabs.has(4)).toBe(false);
+    });
+  });
+});
+
+describe("unsaved-work guard in background close/reload, and handoff expiry", () => {
+  const guardedExecuteScript = async (details: unknown) => {
+    const d = details as { func?: unknown };
+    if (typeof d?.func === "function" && d.func.name === "probeUnsavedInPage") {
+      return [{ result: { probed: true, guarded: true, reasons: ["unsaved-form-fields"], dirtyCount: 1 } }];
+    }
+    return [{ result: true }];
+  };
+
+  test("closeTab refuses a guarded agent tab without leave and never calls tabs.remove", async () => {
+    const env = makeBackgroundChrome({ executeScript: guardedExecuteScript });
+    await withBackgroundModule("unsaved-close-guard", env.fullChrome, async (bg) => {
+      bg.agentTabs.add(7);
+      await expect(bg.closeTab(7)).rejects.toThrow(/UNSAVED_WORK/);
+      expect(env.calls.some((c) => c.api === "tabs.remove")).toBe(false);
+      expect(bg.agentTabs.has(7)).toBe(true);
+    });
+  });
+
+  test("closeTab with leave closes a guarded agent tab", async () => {
+    const env = makeBackgroundChrome({ executeScript: guardedExecuteScript });
+    await withBackgroundModule("unsaved-close-leave", env.fullChrome, async (bg) => {
+      bg.agentTabs.add(7);
+      const res = await bg.closeTab(7, true);
+      expect(res).toEqual({ ok: true, closed: true });
+      expect(env.calls.some((c) => c.api === "tabs.remove" && c.args[0] === 7)).toBe(true);
+    });
+  });
+
+  test("reloadTab refuses a guarded tab and reloads a clean one", async () => {
+    const guarded = makeBackgroundChrome({ executeScript: guardedExecuteScript });
+    await withBackgroundModule("unsaved-reload-guard", guarded.fullChrome, async (bg) => {
+      bg.agentTabs.add(7);
+      await expect(bg.reloadTab(7)).rejects.toThrow(/UNSAVED_WORK/);
+      expect(guarded.reloadCalls).toEqual([]);
+    });
+
+    const clean = makeBackgroundChrome({});
+    await withBackgroundModule("unsaved-reload-clean", clean.fullChrome, async (bg) => {
+      bg.agentTabs.add(7);
+      await bg.reloadTab(7);
+      expect(clean.reloadCalls).toEqual([{ tabId: 7, opts: { bypassCache: false } }]);
+    });
+  });
+
+  test("handoff expiry alarm is scheduled, cleared on clear, and a late Continue afterwards does nothing", async () => {
+    const env = makeBackgroundChrome({});
+    await withBackgroundModule("handoff-expiry-alarm", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-1", undefined, { timeoutMs: 60_000 });
+      expect(bg.handoffTabs.has(7)).toBe(true);
+      expect(env.alarmCreates).toContainEqual({ name: "bc-handoff-expiry:7:handover-1", opts: { delayInMinutes: 1 } });
+
+      await bg.handoffClear(7, "handover-1");
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      expect(env.alarmClears).toContain("bc-handoff-expiry:7:handover-1");
+
+      // A Continue click that arrives after the clear must not resurrect anything.
+      expect(await bg.completeHandoff(7, "handover-1")).toEqual({ ok: true, completed: false });
+    });
+  });
+
+  test("handoff expiry alarm ends a handoff whose agent went away", async () => {
+    const env = makeBackgroundChrome({});
+    await withBackgroundModule("handoff-expiry-fire", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-2", undefined, { timeoutMs: 60_000 });
+      expect(bg.handoffTabs.has(7)).toBe(true);
+      env.emitAlarm("bc-handoff-expiry:7:handover-2");
+      await new Promise((r) => setTimeout(r, 30));
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      expect(await bg.completeHandoff(7, "handover-2")).toEqual({ ok: true, completed: false });
+    });
+  });
+
+  const twoTabEnv = () =>
+    makeBackgroundChrome({
+      tabs: [
+        { id: 1, windowId: 1, url: "https://user.test", active: true, groupId: -1 },
+        { id: 7, windowId: 1, url: "https://app.test", active: false, groupId: -1 },
+      ],
+    });
+  const activationsTo = (env: ReturnType<typeof makeBackgroundChrome>, tabId: number) =>
+    env.calls.filter(
+      (c) => c.api === "tabs.update" && c.args[0] === tabId && (c.args[1] as Record<string, unknown>)?.["active"] === true,
+    ).length;
+
+  test("timer expiry clears the handoff without restoring the previous tab", async () => {
+    const env = twoTabEnv();
+    await withBackgroundModule("handoff-timer-expiry-norestore", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-timer", undefined, { timeoutMs: 30 });
+      expect(bg.handoffTabs.has(7)).toBe(true);
+      const restoresAtStart = activationsTo(env, 1);
+      await new Promise((r) => setTimeout(r, 90));
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      expect(activationsTo(env, 1)).toBe(restoresAtStart);
+      expect(((await env.fullChrome.tabs.get(1)) as { active: boolean }).active).toBe(false);
+      expect(await bg.completeHandoff(7, "handover-timer")).toEqual({ ok: true, completed: false });
+    });
+  });
+
+  test("alarm expiry clears the handoff without restoring the previous tab", async () => {
+    const env = twoTabEnv();
+    await withBackgroundModule("handoff-alarm-expiry-norestore", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-alarm", undefined, { timeoutMs: 60_000 });
+      expect(bg.handoffTabs.has(7)).toBe(true);
+      const restoresAtStart = activationsTo(env, 1);
+      env.emitAlarm("bc-handoff-expiry:7:handover-alarm");
+      await new Promise((r) => setTimeout(r, 30));
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      expect(activationsTo(env, 1)).toBe(restoresAtStart);
+      expect(((await env.fullChrome.tabs.get(1)) as { active: boolean }).active).toBe(false);
+      expect(await bg.completeHandoff(7, "handover-alarm")).toEqual({ ok: true, completed: false });
+    });
+  });
+
+  test("completeHandoff past the deadline refuses, expires the entry, and moves nobody", async () => {
+    const env = makeBackgroundChrome({});
+    await withBackgroundModule("handoff-past-deadline", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-3", undefined, { timeoutMs: 60_000 });
+      const entry = bg.handoffTabs.get(7) as { deadline: number };
+      entry.deadline = Date.now() - 1_000;
+      const activationsBefore = env.calls.filter(
+        (c) => c.api === "tabs.update" && (c.args[1] as Record<string, unknown>)?.["active"] === true,
+      ).length;
+      const res = await bg.completeHandoff(7, "handover-3");
+      expect(res).toEqual({ ok: true, completed: false, expired: true });
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      const activationsAfter = env.calls.filter(
+        (c) => c.api === "tabs.update" && (c.args[1] as Record<string, unknown>)?.["active"] === true,
+      ).length;
+      expect(activationsAfter).toBe(activationsBefore);
+    });
+  });
+
+  test("handoff entry restored from session storage after worker restart completes normally", async () => {
+    const env = makeBackgroundChrome({});
+    await withBackgroundModule("handoff-restore-live", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-4", undefined, { timeoutMs: 60_000 });
+      const stored = (await env.fullChrome.storage.session.get(["bcHandoffs"])) as {
+        bcHandoffs: Record<string, { handoffId: string }>;
+      };
+      expect(stored.bcHandoffs["7"]?.handoffId).toBe("handover-4");
+      // Simulate the worker losing its in-memory map, then restoring from storage.
+      bg.handoffTabs.clear();
+      await bg.restoreHandoffs();
+      expect(bg.handoffTabs.has(7)).toBe(true);
+      expect(await bg.completeHandoff(7, "handover-4")).toMatchObject({ ok: true, completed: true });
+    });
+  });
+
+  test("handoff restored past its deadline is dropped, not revived", async () => {
+    const env = makeBackgroundChrome({});
+    await withBackgroundModule("handoff-restore-expired", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-5", undefined, { timeoutMs: 60_000 });
+      const stored = (await env.fullChrome.storage.session.get(["bcHandoffs"])) as {
+        bcHandoffs: Record<string, { deadline: number }>;
+      };
+      stored.bcHandoffs["7"]!.deadline = Date.now() - 1_000;
+      await env.fullChrome.storage.session.set({ bcHandoffs: stored.bcHandoffs });
+      bg.handoffTabs.clear();
+      await bg.restoreHandoffs();
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      expect(await bg.completeHandoff(7, "handover-5")).toEqual({ ok: true, completed: false });
+      const after = (await env.fullChrome.storage.session.get(["bcHandoffs"])) as { bcHandoffs: unknown };
+      expect(after.bcHandoffs).toEqual({});
     });
   });
 });

@@ -808,7 +808,7 @@ describe("script: page.handoff(message, {timeout})", () => {
     expect(extCalls).toEqual([
       {
         op: "handoff_start",
-        params: { targetId: "extension:42", message: "Solve the CAPTCHA", handoffId: startedId },
+        params: { targetId: "extension:42", message: "Solve the CAPTCHA", handoffId: startedId, timeoutMs: 15_000 },
       },
     ]);
     expect(waitInputs).toHaveLength(1);
@@ -838,7 +838,49 @@ describe("script: page.handoff(message, {timeout})", () => {
     expect(res.ok).toBe(false);
     expect(textOf(res)).toContain("HANDOFF_TIMEOUT: handoff timed out after 2s");
     expect(textOf(res)).toContain("#1 handoff FAIL");
-    expect(extCalls).toEqual(["handoff_start", "handoff_clear"]);
+    expect(extCalls).toEqual(["handoff_start", "handoff_expire"]);
+  });
+
+  test("page.handoff in script is cleared by id when the client goes away", async () => {
+    let startedId = "";
+    const extCalls: Array<{ op: string; params: Record<string, unknown> }> = [];
+    const invoke = async (op: string): Promise<InvokeResult> => {
+      if (op === "read_events") return { ok: true, data: { events: [] } };
+      if (op === "wait_for_event") {
+        return new Promise<InvokeResult>((resolve) => {
+          const timer = setTimeout(
+            () => resolve({ ok: true, data: { found: false, timedOut: true, waitedMs: 5_000 } }),
+            5_000,
+          );
+          (timer as unknown as { unref?: () => void }).unref?.();
+        });
+      }
+      return { ok: true, data: {} };
+    };
+    const extensionRequest = async (op: string, params: Record<string, unknown> = {}) => {
+      extCalls.push({ op, params });
+      if (op === "handoff_start") startedId = String(params["handoffId"] ?? "");
+      return { ok: true };
+    };
+
+    const handle = createPageHelperHandler(invoke, undefined, undefined, { extensionRequest });
+    const controller = new AbortController();
+    const pending = handle(
+      "script",
+      { code: `await page.handoff("Sign in", { timeout: 60 });` },
+      "extension:42",
+      controller.signal,
+    );
+    for (let i = 0; i < 100 && !extCalls.some((c) => c.op === "handoff_start"); i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(startedId).not.toBe("");
+    controller.abort();
+    const res = await pending;
+    expect(res.ok).toBe(false);
+    expect(textOf(res)).toContain("HANDOFF_ABORTED");
+    expect(extCalls.map((c) => c.op)).toEqual(["handoff_start", "handoff_expire"]);
+    expect(extCalls[1]?.params).toEqual({ targetId: "extension:42", handoffId: startedId });
   });
 
   test("rejects on non-extension tabs with INPUT_INVALID", async () => {

@@ -302,7 +302,9 @@ export async function runPacingCheck(
     evalJson<{ l: number; t: number; r: number; b: number }>(`(()=>{const r=document.getElementById('${id}').getBoundingClientRect();return {l:r.left,t:r.top,r:r.right,b:r.bottom}})()`);
   const navClick = async (fast: boolean) => {
     const flag = fast ? ["--fast"] : [];
-    const nav = await timed(["nav", ...flag, `${base}/pacing`]);
+    // The tab still holds the filled pacing form by design: leaving it is an
+    // explicit discard, so say --leave (the guard would otherwise refuse).
+    const nav = await timed(["nav", ...flag, `${base}/pacing`, "--leave"]);
     const click = await timed(["click", ...flag, "Pacing target"]);
     const evs = keep(await events());
     await dump(`navclick-${fast ? "fast" : "natural"}`, { nav, click, evs });
