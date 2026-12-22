@@ -10,6 +10,8 @@ import { AGENT_GROUPS_STORAGE_KEY, agentGroupTitleRe, createWindowGroups, findTa
 import { DEFAULT_SETTINGS, normalizeSettings, stripGroupCount } from "../extension/lib/settings.js";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
 import { closeFault, firstAgentTab, statusNotice } from "../extension/lib/status-notice.js";
+// @ts-expect-error Plain ES module in extension/lib without .d.ts
+import { armLeaveDialogs } from "../extension/lib/unsaved-guard.js";
 import { cleanProfileName, createExtensionBackend, EXTENSION_ORIGIN } from "../src/backends/extension";
 import { createPageHelperHandler } from "../src/page-runner";
 
@@ -1411,7 +1413,7 @@ describe("page-runner handoff command", () => {
     expect(res.ok ? "" : res.error.message).toBe("HANDOFF_TIMEOUT: handoff timed out after 2s");
 
     expect(calls.some((c) => c.op === "execute_cdp")).toBe(false);
-    expect(extCalls.map((c) => c.op)).toEqual(["handoff_start", "handoff_clear"]);
+    expect(extCalls.map((c) => c.op)).toEqual(["handoff_start", "handoff_expire"]);
     expect(extCalls[1]?.params).toEqual({ targetId: "extension:42", handoffId: startedId });
   });
 
@@ -1448,7 +1450,7 @@ describe("page-runner handoff command", () => {
     const res = await pending;
     expect(res.ok).toBe(false);
     expect(res.ok ? "" : res.error.message).toContain("HANDOFF_ABORTED");
-    expect(extCalls.map((c) => c.op)).toEqual(["handoff_start", "handoff_clear"]);
+    expect(extCalls.map((c) => c.op)).toEqual(["handoff_start", "handoff_expire"]);
     expect(extCalls[1]?.params).toEqual({ targetId: "extension:42", handoffId: startedId });
   });
 
@@ -1921,5 +1923,24 @@ describe("close agent tabs", () => {
     expect(await cleanup.closeAllAgentTabs()).toEqual([2]);
     expect([...fake.tabMap.keys()].sort()).toEqual([1, 3, 4]);
     expect(agentTabs.has(2)).toBe(false);
+  });
+});
+
+describe("debugger hub Page.enable failure and leave arming", () => {
+  test("a failed Page.enable at attach is recorded, and leave arming refuses on it", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [{ id: 7, windowId: 1, url: "https://app.test", active: true, groupId: -1 }],
+    });
+    fake.debuggerHandlers.sendCommand = async (_target: { tabId: number }, method: string) => {
+      if (method === "Page.enable") throw new Error("Page.enable refused (mock)");
+      return {};
+    };
+    const hub = createDebuggerHub({ chrome: fake.chrome, enablePageOnAttach: true });
+    const entry = await hub.ensureAttached(7);
+    expect(entry.pageEnabled).toBe(false);
+    expect(entry.pageEnableFailed).toBe(true);
+    await expect(armLeaveDialogs(hub, 7)).rejects.toThrow(/REFUSED: could not arm dialog handling/);
+    await hub.detachTab(7).catch(() => {});
   });
 });

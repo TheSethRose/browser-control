@@ -1,8 +1,12 @@
 // Unsaved-work guard: before a tab is navigated, reloaded, or closed, probe the page
-// from the extension without touching it. A guarded page stops the action with a clear
-// UNSAVED_WORK error instead of letting Chrome put a "Leave site?" box on a background
-// tab. An explicit leave discards the work on tabs Browser Control opened, through the
-// debugger dialog path so Chrome never shows the box or brings the tab forward.
+// from the extension without touching it. A page the probe finds guarded stops the
+// action with a clear UNSAVED_WORK error before anything unloads, so detected work
+// never reaches Chrome's "Leave site?" prompt. An explicit leave discards the work
+// on tabs Browser Control opened, through the debugger dialog path: when arming
+// succeeds the dialog is delivered here instead of shown, and no tab is brought
+// forward. Residual: dirty state kept only in page JavaScript under an
+// addEventListener handler is invisible to the probe and can still prompt in
+// headed Chrome when leave is not armed.
 // The probe logic mirrors src/unsaved.ts (the CDP-side probe); keep the two in sync.
 
 /**
@@ -187,9 +191,10 @@ export async function assertMayLeaveUnsaved(
 }
 
 /**
- * Arm the debugger dialog path for an explicit leave: attach (the hub enables Page on
- * attach), then auto-accept only beforeunload dialogs so Chrome shows no box and the
- * background tab is not brought forward. Returns an unsubscribe function. If arming
+ * Arm the debugger dialog path for an explicit leave: attach, verify Page is
+ * actually enabled, then auto-accept only beforeunload dialogs so the dialog is
+ * delivered here instead of shown by Chrome and the background tab is not brought
+ * forward. Returns an unsubscribe function. If arming
  * fails for any reason this throws a coded REFUSED error instead of letting the caller
  * proceed blind into a possible Chrome UI box.
  */
@@ -197,6 +202,11 @@ export async function armLeaveDialogs(hub, tabId) {
   let unsubscribe;
   try {
     await hub.ensureAttached(tabId);
+    // Attach alone is not proof Page is on: the hub tolerates a failed Page.enable
+    // so dialog probing can surface an already-open dialog. Leave arming cannot
+    // tolerate it, because without Page enabled a beforeunload dialog goes to
+    // Chrome UI instead of the hub. Enable explicitly and fail here if it refuses.
+    await hub.sendCommand(tabId, "Page.enable", {});
     unsubscribe = hub.subscribeDialogOpening(tabId, (info) => {
       if (info?.type !== "beforeunload") return;
       hub.sendCommand(tabId, "Page.handleJavaScriptDialog", { accept: true }, { allowWhileDialog: true }).catch(() => {});

@@ -838,7 +838,7 @@ describe("script: page.handoff(message, {timeout})", () => {
     expect(res.ok).toBe(false);
     expect(textOf(res)).toContain("HANDOFF_TIMEOUT: handoff timed out after 2s");
     expect(textOf(res)).toContain("#1 handoff FAIL");
-    expect(extCalls).toEqual(["handoff_start", "handoff_clear"]);
+    expect(extCalls).toEqual(["handoff_start", "handoff_expire"]);
   });
 
   test("page.handoff in script is cleared by id when the client goes away", async () => {
@@ -879,7 +879,7 @@ describe("script: page.handoff(message, {timeout})", () => {
     const res = await pending;
     expect(res.ok).toBe(false);
     expect(textOf(res)).toContain("HANDOFF_ABORTED");
-    expect(extCalls.map((c) => c.op)).toEqual(["handoff_start", "handoff_clear"]);
+    expect(extCalls.map((c) => c.op)).toEqual(["handoff_start", "handoff_expire"]);
     expect(extCalls[1]?.params).toEqual({ targetId: "extension:42", handoffId: startedId });
   });
 

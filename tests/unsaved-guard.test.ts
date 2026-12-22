@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
 import { armLeaveDialogs, assertMayLeaveUnsaved, probeBeforeUnloadHandlerInPage, probeUnsaved, probeUnsavedInPage, unsavedDecision } from "../extension/lib/unsaved-guard.js";
+import type { InvokeResult } from "@agent-software/core";
+import { inspectPerf } from "../src/devtools";
+import { clearOwnedCdpTargets, recordOwnedCdpTarget } from "../src/session";
 import { parseUnsavedProbe, probeHref, unsavedRefusal, withHandlerPresent } from "../src/unsaved";
 
 const guardedProbe = { probed: true, guarded: true, reasons: ["unsaved-form-fields"], dirtyCount: 2, handlerPresent: false, editablePresent: false };
@@ -221,9 +224,29 @@ describe("armLeaveDialogs", () => {
     listener!({ type: "beforeunload" });
     listener!({ type: "alert" });
     listener!({ type: "confirm" });
-    expect(sent).toEqual([["Page.handleJavaScriptDialog", { accept: true }, 7]]);
+    expect(sent).toEqual([
+      ["Page.enable", {}, 7],
+      ["Page.handleJavaScriptDialog", { accept: true }, 7],
+    ]);
     release();
     expect(unsubscribed).toBe(true);
+  });
+
+  test("Page.enable failure at arming refuses and never subscribes", async () => {
+    let subscribed = false;
+    const hub = {
+      ensureAttached: async () => ({}),
+      sendCommand: async (_tabId: number, method: string) => {
+        if (method === "Page.enable") throw new Error("Page.enable refused (mock)");
+        return {};
+      },
+      subscribeDialogOpening: () => {
+        subscribed = true;
+        return () => {};
+      },
+    };
+    await expect(armLeaveDialogs(hub, 7)).rejects.toThrow(/REFUSED: could not arm dialog handling/);
+    expect(subscribed).toBe(false);
   });
 
   test("attach failure refuses instead of proceeding blind", async () => {
@@ -283,5 +306,76 @@ describe("src/unsaved (CDP side)", () => {
     expect(refusedPlain).not.toContain("--leave");
     expect(unsavedRefusal(unprobed, "navigate away from", false, false)).toBeNull();
     expect(unsavedRefusal(cleanProbe, "reload", false, false)).toBeNull();
+  });
+});
+
+describe("perf reload dialog acceptance (event-based, never error text)", () => {
+  const guardedValue = JSON.stringify({ probed: true, dirtyCount: 1, editablePresent: false, handlerPresent: true, href: "https://x.test/" });
+
+  function perfFake(dialogEvent: { type: string } | null, reloadFailures: number) {
+    const accepted: unknown[] = [];
+    let reloadAttempts = 0;
+    const invoke = async (op: string, input: Record<string, unknown> = {}): Promise<InvokeResult> => {
+      if (op === "read_events") return { ok: true, data: { events: [] } } as InvokeResult;
+      if (op === "wait_for_event") {
+        if (input["method"] === "Page.javascriptDialogOpening") {
+          return (dialogEvent
+            ? { ok: true, data: { found: true, event: { method: "Page.javascriptDialogOpening", params: dialogEvent } } }
+            : { ok: true, data: { found: false, timedOut: true, waitedMs: 1_500 } }) as InvokeResult;
+        }
+        return { ok: true, data: { found: true, event: { method: "Tracing.tracingComplete", params: {} } } } as InvokeResult;
+      }
+      if (op === "execute_cdp") {
+        const method = String(input["method"] ?? "");
+        if (method === "Runtime.evaluate") return { ok: true, data: { result: { value: guardedValue } } } as InvokeResult;
+        if (method === "Page.reload") {
+          reloadAttempts++;
+          if (reloadAttempts <= reloadFailures) {
+            return {
+              ok: false,
+              error: { code: "EXECUTION_FAILED", message: "CDP_TIMEOUT: Page.reload blocked by beforeunload dialog (lookalike text)" },
+            } as InvokeResult;
+          }
+          return { ok: true, data: { result: {} } } as InvokeResult;
+        }
+        if (method === "Page.handleJavaScriptDialog") {
+          accepted.push(input["params"]);
+          return { ok: true, data: { result: {} } } as InvokeResult;
+        }
+        return { ok: true, data: { result: {} } } as InvokeResult;
+      }
+      return { ok: true, data: {} } as InvokeResult;
+    };
+    return { invoke, accepted, reloadAttempts: () => reloadAttempts };
+  }
+
+  test("error text that merely mentions beforeunload, with no such event, accepts nothing", async () => {
+    recordOwnedCdpTarget("PERF-TAB-1");
+    const fake = perfFake(null, 99);
+    const res = await inspectPerf(fake.invoke, { reload: true, leave: true, durationMs: 250 }, "PERF-TAB-1");
+    clearOwnedCdpTargets();
+    expect(res.ok).toBe(false);
+    expect(fake.accepted).toEqual([]);
+    expect(fake.reloadAttempts()).toBe(1);
+  });
+
+  test("a dialog event of another type is not accepted either", async () => {
+    recordOwnedCdpTarget("PERF-TAB-1");
+    const fake = perfFake({ type: "alert" }, 99);
+    const res = await inspectPerf(fake.invoke, { reload: true, leave: true, durationMs: 250 }, "PERF-TAB-1");
+    clearOwnedCdpTargets();
+    expect(res.ok).toBe(false);
+    expect(fake.accepted).toEqual([]);
+    expect(fake.reloadAttempts()).toBe(1);
+  });
+
+  test("an actual beforeunload event is accepted once and the reload retries", async () => {
+    recordOwnedCdpTarget("PERF-TAB-1");
+    const fake = perfFake({ type: "beforeunload" }, 1);
+    const res = await inspectPerf(fake.invoke, { reload: true, leave: true, durationMs: 250 }, "PERF-TAB-1");
+    clearOwnedCdpTargets();
+    expect(res.ok).toBe(true);
+    expect(fake.accepted).toEqual([{ accept: true }]);
+    expect(fake.reloadAttempts()).toBe(2);
   });
 });

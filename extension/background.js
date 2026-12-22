@@ -536,8 +536,9 @@ function clearHandoffExpiry(entry) {
 /**
  * Bound a handoff even when the agent that asked for it is gone: a timer for the
  * common case, plus a chrome alarm so the expiry still fires if this service worker
- * was asleep when the timer would have run. Expiry goes through handoffClear, so a
- * late Continue click afterwards finds no matching entry and does nothing.
+ * was asleep when the timer would have run. Expiry goes through expireHandoff:
+ * a timeout is not a completion, so it clears the entry without restoring any
+ * tab, and a late Continue click afterwards finds nothing and does nothing.
  */
 function scheduleHandoffExpiry(tabId, entry, timeoutMs) {
   const ms = Number(timeoutMs);
@@ -550,7 +551,7 @@ function scheduleHandoffExpiry(tabId, entry, timeoutMs) {
     /* the timer below still bounds the handoff while the worker is awake */
   }
   entry.expiryTimer = setTimeout(() => {
-    handoffClear(tabId, entry.handoffId).catch(() => {});
+    expireHandoff(tabId, entry.handoffId);
   }, ms);
 }
 
@@ -1724,6 +1725,11 @@ async function handleRequest(msg) {
       return await handoffClear(tabId, params.handoffId);
     }
 
+    case "handoff_expire": {
+      // Timeout/abort ending, not a completion: clear by id with no tab restore.
+      return { ok: true, tabId, expired: expireHandoff(tabId, params.handoffId) };
+    }
+
     case "navigate": {
       const timeoutMs = Number(params.timeoutMs) || 30_000;
       const sessionKey = validSessionKey(params.sessionKey);
@@ -2459,7 +2465,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     const tabId = Number(parts[1]);
     const handoffId = parts.slice(2).join(":");
     const entry = handoffTabs.get(tabId);
-    if (entry?.handoffId === handoffId) handoffClear(tabId, handoffId).catch(() => {});
+    if (entry?.handoffId === handoffId) expireHandoff(tabId, handoffId);
   }
 });
 

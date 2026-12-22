@@ -2755,7 +2755,10 @@ export function createPageHelperHandler(
       options.extensionRequest ??
       ((globalThis as Record<symbol, unknown>)[EXTENSION_REQUEST_SYMBOL] as ExtensionRequestFn | undefined);
 
-    const callExtensionHandoff = async (op: "handoff_start" | "handoff_clear", params: Json): Promise<InvokeResult> => {
+    const callExtensionHandoff = async (
+      op: "handoff_start" | "handoff_clear" | "handoff_expire",
+      params: Json,
+    ): Promise<InvokeResult> => {
       if (!extRequest) {
         const msg = extOnly
           ? extensionOnlyMessage("handoff requires the browser-control extension relay")
@@ -2817,11 +2820,12 @@ export function createPageHelperHandler(
         try {
           waited = clientGone ? await Promise.race([waitCall, clientGone]) : await waitCall;
         } catch {
-          await callExtensionHandoff("handoff_clear", { handoffId }).catch(() => {});
+          // Client gone is an ending, not a completion: expire without any restore.
+          await callExtensionHandoff("handoff_expire", { handoffId }).catch(() => {});
           return failure("EXECUTION_FAILED", "HANDOFF_ABORTED: the waiting client went away; handoff ended");
         }
         if (!waited.ok) {
-          await callExtensionHandoff("handoff_clear", { handoffId }).catch(() => {});
+          await callExtensionHandoff("handoff_expire", { handoffId }).catch(() => {});
           return waited;
         }
 
@@ -2837,7 +2841,8 @@ export function createPageHelperHandler(
         break;
       }
 
-      await callExtensionHandoff("handoff_clear", { handoffId }).catch(() => {});
+      // Deadline reached: a timeout is not a completion, so expire without restoring.
+      await callExtensionHandoff("handoff_expire", { handoffId }).catch(() => {});
       const secs = Math.max(1, Math.round(timeoutMs / 1000));
       return failure("EXECUTION_FAILED", `HANDOFF_TIMEOUT: handoff timed out after ${secs}s`);
     } finally {

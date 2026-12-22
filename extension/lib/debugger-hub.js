@@ -95,6 +95,7 @@ export function createDebuggerHub({
       url,
       focusEmulationEnabled: false,
       pageEnabled: false,
+      pageEnableFailed: false,
       runtimeEnabled: false,
       postAttachTimedOut: false,
       mainFrameId: undefined,
@@ -252,8 +253,15 @@ export function createDebuggerHub({
           .sendCommand({ tabId }, "Page.enable", {})
           .then(() => {
             entry.pageEnabled = true;
+            entry.pageEnableFailed = false;
           })
-          .catch(() => {}),
+          .catch(() => {
+            // Recorded, not hidden: attach tolerance stays for dialog probing
+            // (a blocked Page.enable there is how an open dialog surfaces), but
+            // callers that need Page guaranteed on (leave arming) check this and
+            // re-enable explicitly instead of proceeding blind.
+            entry.pageEnableFailed = true;
+          }),
       );
     }
     if (tasks.length === 0) return;

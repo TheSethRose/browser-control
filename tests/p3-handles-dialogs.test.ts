@@ -2294,6 +2294,47 @@ describe("unsaved-work guard in background close/reload, and handoff expiry", ()
     });
   });
 
+  const twoTabEnv = () =>
+    makeBackgroundChrome({
+      tabs: [
+        { id: 1, windowId: 1, url: "https://user.test", active: true, groupId: -1 },
+        { id: 7, windowId: 1, url: "https://app.test", active: false, groupId: -1 },
+      ],
+    });
+  const activationsTo = (env: ReturnType<typeof makeBackgroundChrome>, tabId: number) =>
+    env.calls.filter(
+      (c) => c.api === "tabs.update" && c.args[0] === tabId && (c.args[1] as Record<string, unknown>)?.["active"] === true,
+    ).length;
+
+  test("timer expiry clears the handoff without restoring the previous tab", async () => {
+    const env = twoTabEnv();
+    await withBackgroundModule("handoff-timer-expiry-norestore", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-timer", undefined, { timeoutMs: 30 });
+      expect(bg.handoffTabs.has(7)).toBe(true);
+      const restoresAtStart = activationsTo(env, 1);
+      await new Promise((r) => setTimeout(r, 90));
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      expect(activationsTo(env, 1)).toBe(restoresAtStart);
+      expect(((await env.fullChrome.tabs.get(1)) as { active: boolean }).active).toBe(false);
+      expect(await bg.completeHandoff(7, "handover-timer")).toEqual({ ok: true, completed: false });
+    });
+  });
+
+  test("alarm expiry clears the handoff without restoring the previous tab", async () => {
+    const env = twoTabEnv();
+    await withBackgroundModule("handoff-alarm-expiry-norestore", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-alarm", undefined, { timeoutMs: 60_000 });
+      expect(bg.handoffTabs.has(7)).toBe(true);
+      const restoresAtStart = activationsTo(env, 1);
+      env.emitAlarm("bc-handoff-expiry:7:handover-alarm");
+      await new Promise((r) => setTimeout(r, 30));
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      expect(activationsTo(env, 1)).toBe(restoresAtStart);
+      expect(((await env.fullChrome.tabs.get(1)) as { active: boolean }).active).toBe(false);
+      expect(await bg.completeHandoff(7, "handover-alarm")).toEqual({ ok: true, completed: false });
+    });
+  });
+
   test("completeHandoff past the deadline refuses, expires the entry, and moves nobody", async () => {
     const env = makeBackgroundChrome({});
     await withBackgroundModule("handoff-past-deadline", env.fullChrome, async (bg) => {

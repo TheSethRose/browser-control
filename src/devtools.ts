@@ -247,12 +247,33 @@ export async function inspectPerf(invoke: Invoker, input: Json, targetId?: strin
       const probeValue = probeRes.ok ? ((probeRes.data as Json | undefined)?.["result"] as Json | undefined)?.["value"] : undefined;
       const refusal = unsavedRefusal(parseUnsavedProbe(probeValue), "reload", leave, agentOwned);
       if (refusal) return failure("EXECUTION_FAILED", refusal);
+      if (leave && agentOwned) {
+        await invoke("read_events", {
+          method: "Page.javascriptDialogOpening",
+          limit: 1000,
+          clear: true,
+          ...(targetId ? { targetId } : {}),
+        }).catch(() => undefined);
+      }
       let reloaded = await cdp("Page.reload", { ignoreCache: false });
-      // Accept only a beforeunload dialog, and only for leave on an owned tab.
-      // Any other dialog stays the caller's to answer with the dialog command.
-      if (!reloaded.ok && leave && agentOwned && /beforeunload/i.test(JSON.stringify(reloaded.error))) {
-        await cdp("Page.handleJavaScriptDialog", { accept: true }).catch(() => undefined);
-        reloaded = await cdp("Page.reload", { ignoreCache: false });
+      // Accept only an actual beforeunload dialog event, type-checked from the
+      // event itself, and only for leave on an owned tab. Error text is never
+      // evidence: a lookalike message with no such event accepts nothing, and
+      // any other dialog stays the caller's to answer with the dialog command.
+      if (!reloaded.ok && leave && agentOwned) {
+        const dialog = await invoke("wait_for_event", {
+          method: "Page.javascriptDialogOpening",
+          timeoutMs: 1_500,
+          consumeBuffer: true,
+          ...(targetId ? { targetId } : {}),
+        }).catch(() => undefined);
+        const eventParams = dialog?.ok
+          ? (((dialog.data as Json | undefined)?.["event"] as Json | undefined)?.["params"] as Json | undefined)
+          : undefined;
+        if (dialog?.ok && (dialog.data as Json)?.["found"] === true && eventParams?.["type"] === "beforeunload") {
+          await cdp("Page.handleJavaScriptDialog", { accept: true }).catch(() => undefined);
+          reloaded = await cdp("Page.reload", { ignoreCache: false });
+        }
       }
       if (!reloaded.ok) return reloaded;
     }
