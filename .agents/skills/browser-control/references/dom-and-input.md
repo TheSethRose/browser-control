@@ -73,7 +73,7 @@ The manual CDP steps still work:
 1. Enable `Page` first: `call execute_cdp '{"method":"Page.enable"}'`.
 2. Detect: `call wait_for_event '{"method":"Page.javascriptDialogOpening","timeoutMs":10000}'` (or drain with `read_events`).
 3. Handle: `call execute_cdp '{"method":"Page.handleJavaScriptDialog","params":{"accept":true}}'` (add `"promptText":"..."` for prompts).
-4. `beforeunload`: accept inside a tolerant try after navigating, or clear beforehand via `eval 'window.onbeforeunload = null'`.
+4. `beforeunload`: never clear it (`window.onbeforeunload = null`) and never accept it by hand to discard work. `nav`, `close`, and reload stop with `UNSAVED_WORK` before leaving; `--leave` on an agent-opened tab accepts the dialog through the debugger so no box shows. Accept a beforeunload dialog by hand only when the user told you to leave that page.
 5. Never try to click a native dialog (it is browser chrome, not DOM). Avoid stubbing `window.alert`/`confirm` on anti-bot sites; stubs also reset on navigation and skip `beforeunload`.
 
 ## 6. Scrolling and viewport emulation
