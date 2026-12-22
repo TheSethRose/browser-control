@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqRtoLoMOk1BhwrLuWxige8hUXp4Fdk+HRxdnuTnMvM4B/hqjrUFKFnnrwCZ1LFlowCkesnjULT2s4cUozfvootvXvQPK0o/a3eNK1VQRq+jv+rO02VMDii52E8EsjkVK1mgBD80L1BdAi3BI96qZ7j1NjWrO68dE3hF89gKJMzYjKVuX3kHW+LLw8nYVxdQSsCImEI2hRqHMekfoOx8Nss6l3DsRmr7bAsk1vWZb0LM2Ob/1MoHraeLaDq2xNSUlcnvA0fCrmRoc7nDHlzkjyZpRDTQIxF4MpYK2FeJpYRoQkffhGj2sz1PX0xIsU6z9nFRM/lQvytajV21o/+j3HwIDAQAB",
+  "name": "BC E2E Extension Reloader",
+  "version": "1.0.0",
+  "description": "E2E only: disables and re-enables Browser Control in the same browser session to simulate an extension reload (chrome.runtime.reload() leaves the MV3 worker dead in Chrome for Testing). Driven by evaluating chrome.management.setEnabled in this worker; it never touches any other extension.",
+  "permissions": ["management"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

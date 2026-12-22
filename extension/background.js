@@ -360,6 +360,9 @@ const windowGroups = createWindowGroups({
   onAdoptPopup: async ({ openerTabId, tabId }) => {
     agentTabs.add(tabId);
     tabCleanup.touchTab(tabId);
+    // No durable fingerprint sync here: adoption grants session ownership above, and the
+    // durable record follows through the tabs.onUpdated sync once adoption/grouping updates
+    // land, mirroring the session grant instead of conferring it from the callback itself.
     await saveTabSets().catch(() => {});
     await tabCleanup.protect(tabId);
     for (const conn of connections.values()) {
@@ -388,6 +391,7 @@ const tabCleanup = createTabCleanup({
   lentTabs,
   getSettings: () => settings,
   isTabInHandoff: (tabId) => handoffTabs.has(tabId),
+  isTabBusy: (tabId) => tabBusy.isBusy(tabId),
   beforeUngroup: (tabId) => windowGroups.beginInternalGroupOp(tabId),
   afterUngroup: (tabId) => windowGroups.endInternalGroupOp(tabId),
   onCloseTab: (tabId, opts) => closeTabInternal(tabId, opts),
@@ -417,7 +421,9 @@ const sessionTabs = createSessionTabs({
   isTabBusy: (tabId) => tabBusy.isBusy(tabId),
 });
 
-// Tab ids are reused after a browser restart, so lent/agent tab sets and idle metadata live in session storage only.
+// Tab ids are reused after a browser restart, so lent tab sets and idle metadata live in session storage. Agent
+// tabs additionally carry a durable fingerprint record in local storage (tab-cleanup.js): ownership survives an
+// extension reload, but a restored record is trusted only when the live tab still matches it exactly.
 const tabSetsReady = tabCleanup.stateReady;
 
 function saveTabSets() {
@@ -482,6 +488,8 @@ async function trackNewAgentTab(tabId, { keepOpen = false } = {}) {
   await saveTabSets();
   await tabCleanup.protect(tabId);
   await windowGroups.addTabToAgentGroup(tabId);
+  // Record the fingerprint after grouping, so it matches the tab as the user last saw it.
+  await tabCleanup.syncAgentTabFingerprint(tabId).catch(() => {});
 }
 
 function originOfUrl(rawUrl) {
@@ -2260,6 +2268,7 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
         agentTabs.add(addedTabId);
         tabCleanup.touchTab(addedTabId);
         if (tabCleanup.keepOpenTabs.has(removedTabId)) tabCleanup.markKeepOpen(addedTabId, true);
+        tabCleanup.syncAgentTabFingerprint(addedTabId).catch(() => {});
         tabCleanup.protect(addedTabId).catch(() => {});
         for (const conn of connections.values()) {
           if (conn.touchedTabs.has(removedTabId)) conn.touchedTabs.add(addedTabId);
@@ -2277,6 +2286,9 @@ chrome.tabs.onActivated.addListener((activeInfo) => {
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   windowGroups.handleTabUpdated(tabId, changeInfo, tab).catch(() => {});
+  // Keep the durable fingerprint current across navigations and group/window moves, so an
+  // extension reload later validates against the tab's last known state, not its open state.
+  if (agentTabs.has(tabId)) tabCleanup.syncAgentTabFingerprint(tabId, tab).catch(() => {});
   // Re-show handoff overlay if the user navigates during a multi-step login/2FA handoff.
   if (changeInfo.status === "complete" && handoffTabs.has(tabId)) {
     const info = handoffTabs.get(tabId);
