@@ -553,6 +553,50 @@ describe("window-groups", () => {
     expect(fake.tabMap.get(4)?.active).toBe(true);
   });
 
+  test("popup adoption does not restore when the user moves while the live active-tab query is in flight", async () => {
+    const fake = makeFakeChrome({
+      windows: [{ id: 1, type: "normal", state: "normal", focused: true }],
+      tabs: [
+        { id: 1, windowId: 1, url: "https://user.test", active: true, index: 0, groupId: -1 },
+        { id: 2, windowId: 1, url: "https://agent.test", active: false, index: 1, groupId: -1 },
+        { id: 3, windowId: 1, url: "https://popup.test", active: true, index: 2, groupId: -1 },
+        { id: 4, windowId: 1, url: "https://user-other.test", active: false, index: 3, groupId: -1 },
+      ],
+    });
+    const agentTabs = new Set([2]);
+    const wg = createWindowGroups({
+      chrome: fake.chrome,
+      getSettings: () => ({ tabGroupMode: "none", autoCollapse: true }),
+      isAgentTab: (id: number) => agentTabs.has(id),
+      onAdoptPopup: async () => {},
+      onPopupAdoptedEvent: () => {},
+    });
+    await wg.handleTabActivated({ tabId: 1, windowId: 1 });
+    await wg.handleTabActivated({ tabId: 3, windowId: 1 });
+
+    // The query answers with stale facts (tab 1 still active) but the user moves to
+    // tab 4 while it is in flight: the activation lands before the query returns.
+    const origQuery = fake.chrome.tabs.query;
+    fake.chrome.tabs.query = async (q: { active?: boolean; windowId?: number; groupId?: number }) => {
+      const stale = await origQuery(q);
+      if (q?.active === true) fake.emitActivated(4);
+      return stale;
+    };
+
+    const handled = await wg.handleCreatedNavigationTarget({
+      sourceTabId: 2,
+      tabId: 3,
+      url: "https://popup.test",
+    });
+
+    expect(handled).toBe(true);
+    const restoresToUserTab = fake.calls.filter(
+      (c) => c.api === "tabs.update" && c.args[0] === 1 && (c.args[1] as Record<string, unknown>)?.["active"] === true,
+    );
+    expect(restoresToUserTab).toHaveLength(0);
+    expect(fake.tabMap.get(4)?.active).toBe(true);
+  });
+
   test("user group titled Agents is never touched and extension group ids persist across SW restart", async () => {
     const fake = makeFakeChrome({
       windows: [{ id: 1, type: "normal", state: "normal", focused: true }],

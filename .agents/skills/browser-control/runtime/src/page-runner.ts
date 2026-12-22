@@ -378,6 +378,11 @@ export function createPageHelperHandler(
   const now = options.now ?? (() => Date.now());
   /** The running command's site pacing; a careful site forces natural pacing whatever the call or switch says. */
   const paceStore = new AsyncLocalStorage<{ host: string; level: PaceLevel; lastHost?: string }>();
+  /**
+   * The outer client's abort signal, so nested calls (script's page.handoff) inherit
+   * it: a killed client must clear its handoff however it was started.
+   */
+  const clientSignalStore = new AsyncLocalStorage<AbortSignal>();
   const careful = (): boolean => paceStore.getStore()?.level === "careful";
   /** `_natural` is the wrapper caller's resolved on/off switch, so status and dispatch agree. */
   const isNatural = (input: Json): boolean =>
@@ -3163,13 +3168,17 @@ export function createPageHelperHandler(
     rawTargetId?: string,
     clientSignal?: AbortSignal,
   ): Promise<InvokeResult> {
+    if (clientSignal && clientSignalStore.getStore() !== clientSignal) {
+      return clientSignalStore.run(clientSignal, () => handlePage(action, input, rawTargetId, undefined));
+    }
+    const effectiveSignal = clientSignal ?? clientSignalStore.getStore();
     const resolved = await resolveTargetBackend(rawTargetId);
     const { extensionTarget, cdpTarget } = resolved;
     if (rawTargetId === undefined) implicitCdpTarget = cdpTarget;
     const targetId = rawTargetId ?? extensionTarget;
     const file = options.pacingFile;
     // A nested command (nav --snap, recipe run) runs inside its caller's pacing.
-    if (!file || action === "pace" || paceStore.getStore()) return runPageAction(action, input, rawTargetId, resolved, targetId, clientSignal);
+    if (!file || action === "pace" || paceStore.getStore()) return runPageAction(action, input, rawTargetId, resolved, targetId, effectiveSignal);
     const state = loadPacing(file);
     let host = action === "nav" ? hostOf(String(input["url"] ?? "")) : (siteByTab.get(tabKeyOf(targetId)) ?? "");
     if (host === "" && action !== "nav" && hasCarefulHost(state, now())) {
@@ -3181,7 +3190,7 @@ export function createPageHelperHandler(
     const paced: Json =
       level === "fast" && input["natural"] !== true ? { ...input, fast: true } : fastIgnored ? { ...input, fast: undefined } : input;
     const ctx: { host: string; level: PaceLevel; lastHost?: string } = { host, level };
-    const res = await paceStore.run(ctx, () => runPageAction(action, paced, rawTargetId, resolved, targetId, clientSignal));
+    const res = await paceStore.run(ctx, () => runPageAction(action, paced, rawTargetId, resolved, targetId, effectiveSignal));
     return withPacing(res, ctx.lastHost || host, fastIgnored, file, targetId);
   }
 

@@ -136,7 +136,7 @@
     },
     {
       "name": "close_target",
-      "description": "Close an agent-opened tab on the extension backend. Refuses tabs Browser Control did not open, and refuses to close a tab with unsaved work unless leave is true. With no targetId, closes the active extension tab.",
+      "description": "Close a tab. On the extension backend, closes only agent-opened tabs and refuses tabs Browser Control did not open. On the cdp backend, closes the target and refuses to discard unsaved work unless leave is true on a tab created through Target.createTarget. With no targetId, closes the active tab.",
       "inputs": {
         "type": "object",
         "properties": {

@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
 // @ts-expect-error Plain ES module in extension/lib without .d.ts
-import { armLeaveDialogs, assertMayLeaveUnsaved, probeUnsaved, probeUnsavedInPage, unsavedDecision } from "../extension/lib/unsaved-guard.js";
-import { parseUnsavedProbe, probeHref, unsavedRefusal } from "../src/unsaved";
+import { armLeaveDialogs, assertMayLeaveUnsaved, probeBeforeUnloadHandlerInPage, probeUnsaved, probeUnsavedInPage, unsavedDecision } from "../extension/lib/unsaved-guard.js";
+import { parseUnsavedProbe, probeHref, unsavedRefusal, withHandlerPresent } from "../src/unsaved";
 
-const guardedProbe = { probed: true, guarded: true, reasons: ["unsaved-form-fields"], dirtyCount: 2 };
-const cleanProbe = { probed: true, guarded: false, reasons: [], dirtyCount: 0 };
-const unprobed = { probed: false, guarded: false, reasons: [], dirtyCount: 0 };
+const guardedProbe = { probed: true, guarded: true, reasons: ["unsaved-form-fields"], dirtyCount: 2, handlerPresent: false, editablePresent: false };
+const cleanProbe = { probed: true, guarded: false, reasons: [], dirtyCount: 0, handlerPresent: false, editablePresent: false };
+const unprobed = { probed: false, guarded: false, reasons: [], dirtyCount: 0, handlerPresent: false, editablePresent: false };
 
 describe("unsavedDecision (extension ownership rules)", () => {
   test("guarded agent tab without leave stops with UNSAVED_WORK naming --leave", () => {
@@ -59,7 +59,7 @@ function fakeChromeWithProbe(result: unknown) {
 
 describe("assertMayLeaveUnsaved", () => {
   test("throws coded UNSAVED_WORK for a guarded agent tab without leave, after probing in ISOLATED world", async () => {
-    const { chrome, calls } = fakeChromeWithProbe(guardedProbe);
+    const { chrome, calls } = fakeChromeWithProbe({ probed: true, dirtyCount: 2, editablePresent: false });
     await expect(
       assertMayLeaveUnsaved(chrome, { tabId: 7, action: "navigate", isAgentTab: () => true }),
     ).rejects.toThrow(/UNSAVED_WORK/);
@@ -70,7 +70,7 @@ describe("assertMayLeaveUnsaved", () => {
   });
 
   test("allows the same tab with leave", async () => {
-    const { chrome } = fakeChromeWithProbe(guardedProbe);
+    const { chrome } = fakeChromeWithProbe({ probed: true, dirtyCount: 2, editablePresent: false });
     const probe = await assertMayLeaveUnsaved(chrome, { tabId: 7, leave: true, action: "close", isAgentTab: () => true });
     expect(probe.guarded).toBe(true);
   });
@@ -92,22 +92,49 @@ describe("assertMayLeaveUnsaved", () => {
     expect(await probeUnsaved({ scripting: {} }, 7)).toEqual(unprobed);
   });
 
-  test("a main-world onbeforeunload handler alone guards the tab even when the isolated form probe is clean", async () => {
-    const worlds: string[] = [];
-    const chrome = {
+  test("a handler alone on a clean page does not guard; handler plus editor content does", async () => {
+    const makeChrome = (editablePresent: boolean) => ({
       scripting: {
-        executeScript: async (details: { func?: unknown; world?: unknown }) => {
-          worlds.push(String(details.world));
+        executeScript: async (details: { func?: unknown }) => {
           const name = typeof details.func === "function" ? (details.func as { name: string }).name : "";
           if (name === "probeBeforeUnloadHandlerInPage") return [{ result: true }];
-          return [{ result: cleanProbe }];
+          return [{ result: { probed: true, dirtyCount: 0, editablePresent } }];
+        },
+      },
+    });
+    const cleanWithHandler = await probeUnsaved(makeChrome(false), 7);
+    expect(cleanWithHandler.handlerPresent).toBe(true);
+    expect(cleanWithHandler.guarded).toBe(false);
+    const editorWithHandler = await probeUnsaved(makeChrome(true), 7);
+    expect(editorWithHandler.guarded).toBe(true);
+    expect(editorWithHandler.reasons).toEqual(["unsaved-editor-content"]);
+  });
+
+  test("debugger listener enumeration finds addEventListener handlers the property check cannot see", async () => {
+    const chrome = {
+      scripting: {
+        executeScript: async (details: { func?: unknown }) => {
+          const name = typeof details.func === "function" ? (details.func as { name: string }).name : "";
+          if (name === "probeBeforeUnloadHandlerInPage") return [{ result: false }];
+          return [{ result: { probed: true, dirtyCount: 0, editablePresent: true } }];
         },
       },
     };
-    const probe = await probeUnsaved(chrome, 7);
+    const sent: string[] = [];
+    const hub = {
+      ensureAttached: async () => ({}),
+      sendCommand: async (_tabId: number, method: string) => {
+        sent.push(method);
+        if (method === "Runtime.evaluate") return { result: { objectId: "win-1" } };
+        if (method === "DOMDebugger.getEventListeners") return { listeners: [{ type: "click" }, { type: "beforeunload" }] };
+        return {};
+      },
+    };
+    const probe = await probeUnsaved(chrome, 7, hub);
+    expect(sent).toContain("DOMDebugger.getEventListeners");
+    expect(probe.handlerPresent).toBe(true);
     expect(probe.guarded).toBe(true);
-    expect(probe.reasons).toEqual(["beforeunload-handler"]);
-    expect(worlds).toEqual(["ISOLATED", "MAIN"]);
+    expect(probe.reasons).toEqual(["unsaved-editor-content"]);
   });
 });
 
@@ -119,52 +146,55 @@ describe("probeUnsavedInPage", () => {
     (globalThis as Record<string, unknown>)["document"] = prevDocument;
   });
 
-  const installDom = (els: unknown[], onbeforeunload: unknown) => {
-    (globalThis as Record<string, unknown>)["window"] = { onbeforeunload };
-    (globalThis as Record<string, unknown>)["document"] = { querySelectorAll: () => els };
+  const installDom = (els: unknown[], editables: unknown[] = []) => {
+    (globalThis as Record<string, unknown>)["window"] = { onbeforeunload: null };
+    (globalThis as Record<string, unknown>)["document"] = {
+      querySelectorAll: (sel: string) => (String(sel).includes("contenteditable") ? editables : els),
+    };
   };
 
   test("flags dirty text fields and ignores hidden and submit inputs", () => {
-    installDom(
-      [
-        { tagName: "INPUT", type: "text", value: "typed", defaultValue: "" },
-        { tagName: "INPUT", type: "hidden", value: "changed", defaultValue: "" },
-        { tagName: "INPUT", type: "submit", value: "Go", defaultValue: "" },
-        { tagName: "TEXTAREA", type: "textarea", value: "same", defaultValue: "same" },
-      ],
-      null,
-    );
+    installDom([
+      { tagName: "INPUT", type: "text", value: "typed", defaultValue: "" },
+      { tagName: "INPUT", type: "hidden", value: "changed", defaultValue: "" },
+      { tagName: "INPUT", type: "submit", value: "Go", defaultValue: "" },
+      { tagName: "TEXTAREA", type: "textarea", value: "same", defaultValue: "same" },
+    ]);
     const r = probeUnsavedInPage();
-    expect(r).toEqual({ probed: true, guarded: true, reasons: ["unsaved-form-fields"], dirtyCount: 1 });
+    expect(r).toEqual({ probed: true, dirtyCount: 1, editablePresent: false });
   });
 
   test("flags dirty checkbox, radio group, and select by defaults", () => {
-    installDom(
-      [
-        { tagName: "INPUT", type: "checkbox", checked: true, defaultChecked: false },
-        { tagName: "INPUT", type: "radio", checked: false, defaultChecked: true },
-        {
-          tagName: "SELECT",
-          type: "select-one",
-          options: [
-            { selected: true, defaultSelected: false },
-            { selected: false, defaultSelected: true },
-          ],
-        },
-        { tagName: "INPUT", type: "text", value: "preset", defaultValue: "preset" },
-      ],
-      null,
-    );
+    installDom([
+      { tagName: "INPUT", type: "checkbox", checked: true, defaultChecked: false },
+      { tagName: "INPUT", type: "radio", checked: false, defaultChecked: true },
+      {
+        tagName: "SELECT",
+        type: "select-one",
+        options: [
+          { selected: true, defaultSelected: false },
+          { selected: false, defaultSelected: true },
+        ],
+      },
+      { tagName: "INPUT", type: "text", value: "preset", defaultValue: "preset" },
+    ]);
     const r = probeUnsavedInPage();
-    expect(r.guarded).toBe(true);
     expect(r.dirtyCount).toBe(3);
+    expect(r.editablePresent).toBe(false);
   });
 
-  test("flags an onbeforeunload handler even with a clean form, and passes a clean page", () => {
-    installDom([], () => {});
-    expect(probeUnsavedInPage().reasons).toEqual(["beforeunload-handler"]);
-    installDom([{ tagName: "INPUT", type: "text", value: "a", defaultValue: "a" }], null);
-    expect(probeUnsavedInPage()).toEqual({ probed: true, guarded: false, reasons: [], dirtyCount: 0 });
+  test("reports non-empty contenteditable content, and passes a clean page", () => {
+    installDom([], [{ textContent: "  draft text " }]);
+    expect(probeUnsavedInPage()).toEqual({ probed: true, dirtyCount: 0, editablePresent: true });
+    installDom([{ tagName: "INPUT", type: "text", value: "a", defaultValue: "a" }], [{ textContent: "   " }]);
+    expect(probeUnsavedInPage()).toEqual({ probed: true, dirtyCount: 0, editablePresent: false });
+  });
+
+  test("handler property probe reads window.onbeforeunload in its own world", () => {
+    (globalThis as Record<string, unknown>)["window"] = { onbeforeunload: () => {} };
+    expect(probeBeforeUnloadHandlerInPage()).toBe(true);
+    (globalThis as Record<string, unknown>)["window"] = { onbeforeunload: null };
+    expect(probeBeforeUnloadHandlerInPage()).toBe(false);
   });
 });
 
@@ -196,7 +226,7 @@ describe("armLeaveDialogs", () => {
     expect(unsubscribed).toBe(true);
   });
 
-  test("attach failure degrades to a no-op release", async () => {
+  test("attach failure refuses instead of proceeding blind", async () => {
     const hub = {
       ensureAttached: async () => {
         throw new Error("cannot attach to chrome:// tab");
@@ -206,26 +236,52 @@ describe("armLeaveDialogs", () => {
       },
       sendCommand: async () => ({}),
     };
-    const release = await armLeaveDialogs(hub, 7);
-    expect(() => release()).not.toThrow();
+    await expect(armLeaveDialogs(hub, 7)).rejects.toThrow(/REFUSED: could not arm dialog handling/);
   });
 });
 
 describe("src/unsaved (CDP side)", () => {
-  test("parses probe JSON and reads href", () => {
-    const payload = JSON.stringify({ probed: true, guarded: true, reasons: ["unsaved-form-fields"], dirtyCount: 1, href: "https://x.test/form#top" });
-    expect(parseUnsavedProbe(payload).guarded).toBe(true);
-    expect(probeHref(payload)).toBe("https://x.test/form#top");
+  test("parses probe JSON, computes guarded from parts, and reads href", () => {
+    const dirty = JSON.stringify({ probed: true, dirtyCount: 1, editablePresent: false, handlerPresent: true, href: "https://x.test/form#top" });
+    expect(parseUnsavedProbe(dirty).guarded).toBe(true);
+    expect(parseUnsavedProbe(dirty).reasons).toEqual(["unsaved-form-fields"]);
+    expect(probeHref(dirty)).toBe("https://x.test/form#top");
+
+    const handlerOnlyClean = JSON.stringify({ probed: true, dirtyCount: 0, editablePresent: false, handlerPresent: true });
+    const hn = parseUnsavedProbe(handlerOnlyClean);
+    expect(hn.handlerPresent).toBe(true);
+    expect(hn.guarded).toBe(false);
+
+    const editor = JSON.stringify({ probed: true, dirtyCount: 0, editablePresent: true, handlerPresent: true });
+    expect(parseUnsavedProbe(editor).reasons).toEqual(["unsaved-editor-content"]);
+
     expect(parseUnsavedProbe("not json")).toEqual(unprobed);
     expect(parseUnsavedProbe(42)).toEqual(unprobed);
     expect(probeHref(undefined)).toBe("");
   });
 
-  test("refuses a guarded page without leave, allows with leave, allows unprobed", () => {
-    expect(unsavedRefusal(guardedProbe, "navigate away from", false)).toContain("UNSAVED_WORK");
-    expect(unsavedRefusal(guardedProbe, "navigate away from", false)).toContain("leave:true");
-    expect(unsavedRefusal(guardedProbe, "navigate away from", true)).toBeNull();
-    expect(unsavedRefusal(unprobed, "navigate away from", false)).toBeNull();
-    expect(unsavedRefusal(cleanProbe, "reload", false)).toBeNull();
+  test("withHandlerPresent upgrades handler detection without guarding a clean page", () => {
+    const cleanEditor = parseUnsavedProbe(
+      JSON.stringify({ probed: true, dirtyCount: 0, editablePresent: true, handlerPresent: false }),
+    );
+    expect(cleanEditor.guarded).toBe(false);
+    const upgraded = withHandlerPresent(cleanEditor);
+    expect(upgraded.handlerPresent).toBe(true);
+    expect(upgraded.guarded).toBe(true);
+  });
+
+  test("refusal honors ownership: leave works only on owned tabs", () => {
+    const guarded = parseUnsavedProbe(JSON.stringify({ probed: true, dirtyCount: 1, editablePresent: false, handlerPresent: false }));
+    expect(guarded.guarded).toBe(true);
+    expect(unsavedRefusal(guarded, "navigate away from", false, true)).toContain("leave:true");
+    expect(unsavedRefusal(guarded, "navigate away from", true, true)).toBeNull();
+    const refusedLeave = unsavedRefusal(guarded, "navigate away from", true, false);
+    expect(refusedLeave).toContain("REFUSED:");
+    expect(refusedLeave).toContain("not opened through Browser Control");
+    const refusedPlain = unsavedRefusal(guarded, "navigate away from", false, false);
+    expect(refusedPlain).toContain("UNSAVED_WORK");
+    expect(refusedPlain).not.toContain("--leave");
+    expect(unsavedRefusal(unprobed, "navigate away from", false, false)).toBeNull();
+    expect(unsavedRefusal(cleanProbe, "reload", false, false)).toBeNull();
   });
 });

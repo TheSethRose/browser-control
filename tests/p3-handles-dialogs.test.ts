@@ -1338,6 +1338,7 @@ async function withBackgroundModule<T>(
     ) => Promise<Record<string, unknown>>;
     handoffClear: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
     completeHandoff: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
+    restoreHandoffs: () => Promise<void>;
     closeTab: (tabId: number, leave?: boolean) => Promise<Record<string, unknown>>;
     reloadTab: (tabId: number, leave?: boolean, bypassCache?: boolean) => Promise<Record<string, unknown>>;
     agentTabs: Set<number>;
@@ -1359,6 +1360,7 @@ async function withBackgroundModule<T>(
       ) => Promise<Record<string, unknown>>;
       handoffClear: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
       completeHandoff: (tabId: number, handoffId: string) => Promise<Record<string, unknown>>;
+      restoreHandoffs: () => Promise<void>;
       closeTab: (tabId: number, leave?: boolean) => Promise<Record<string, unknown>>;
       reloadTab: (tabId: number, leave?: boolean, bypassCache?: boolean) => Promise<Record<string, unknown>>;
       agentTabs: Set<number>;
@@ -2289,6 +2291,59 @@ describe("unsaved-work guard in background close/reload, and handoff expiry", ()
       await new Promise((r) => setTimeout(r, 30));
       expect(bg.handoffTabs.has(7)).toBe(false);
       expect(await bg.completeHandoff(7, "handover-2")).toEqual({ ok: true, completed: false });
+    });
+  });
+
+  test("completeHandoff past the deadline refuses, expires the entry, and moves nobody", async () => {
+    const env = makeBackgroundChrome({});
+    await withBackgroundModule("handoff-past-deadline", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-3", undefined, { timeoutMs: 60_000 });
+      const entry = bg.handoffTabs.get(7) as { deadline: number };
+      entry.deadline = Date.now() - 1_000;
+      const activationsBefore = env.calls.filter(
+        (c) => c.api === "tabs.update" && (c.args[1] as Record<string, unknown>)?.["active"] === true,
+      ).length;
+      const res = await bg.completeHandoff(7, "handover-3");
+      expect(res).toEqual({ ok: true, completed: false, expired: true });
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      const activationsAfter = env.calls.filter(
+        (c) => c.api === "tabs.update" && (c.args[1] as Record<string, unknown>)?.["active"] === true,
+      ).length;
+      expect(activationsAfter).toBe(activationsBefore);
+    });
+  });
+
+  test("handoff entry restored from session storage after worker restart completes normally", async () => {
+    const env = makeBackgroundChrome({});
+    await withBackgroundModule("handoff-restore-live", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-4", undefined, { timeoutMs: 60_000 });
+      const stored = (await env.fullChrome.storage.session.get(["bcHandoffs"])) as {
+        bcHandoffs: Record<string, { handoffId: string }>;
+      };
+      expect(stored.bcHandoffs["7"]?.handoffId).toBe("handover-4");
+      // Simulate the worker losing its in-memory map, then restoring from storage.
+      bg.handoffTabs.clear();
+      await bg.restoreHandoffs();
+      expect(bg.handoffTabs.has(7)).toBe(true);
+      expect(await bg.completeHandoff(7, "handover-4")).toMatchObject({ ok: true, completed: true });
+    });
+  });
+
+  test("handoff restored past its deadline is dropped, not revived", async () => {
+    const env = makeBackgroundChrome({});
+    await withBackgroundModule("handoff-restore-expired", env.fullChrome, async (bg) => {
+      await bg.handoffStart(7, "Do the step", "handover-5", undefined, { timeoutMs: 60_000 });
+      const stored = (await env.fullChrome.storage.session.get(["bcHandoffs"])) as {
+        bcHandoffs: Record<string, { deadline: number }>;
+      };
+      stored.bcHandoffs["7"]!.deadline = Date.now() - 1_000;
+      await env.fullChrome.storage.session.set({ bcHandoffs: stored.bcHandoffs });
+      bg.handoffTabs.clear();
+      await bg.restoreHandoffs();
+      expect(bg.handoffTabs.has(7)).toBe(false);
+      expect(await bg.completeHandoff(7, "handover-5")).toEqual({ ok: true, completed: false });
+      const after = (await env.fullChrome.storage.session.get(["bcHandoffs"])) as { bcHandoffs: unknown };
+      expect(after.bcHandoffs).toEqual({});
     });
   });
 });

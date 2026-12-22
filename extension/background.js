@@ -36,6 +36,7 @@ const PAGE_HELPERS_FILE = "page-helpers.js";
 const PAGE_HELPERS_VERSION = 16;
 const OVERLAY_FILE = "content-overlay.js";
 const HANDOFF_NOTIF_PREFIX = "bc-handoff-";
+const HANDOFFS_STORAGE_KEY = "bcHandoffs";
 const HANDOFF_ICON_DATA_URL =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAEBgIApD5fRAAAAABJRU5ErkJggg==";
 
@@ -394,6 +395,7 @@ const tabCleanup = createTabCleanup({
     const prevHandoff = handoffTabs.get(tabId);
     clearHandoffExpiry(prevHandoff);
     handoffTabs.delete(tabId);
+    persistHandoffs().catch(() => {});
     if (prevHandoff?.notifId) {
       chrome.notifications?.clear?.(prevHandoff.notifId)?.catch?.(() => {});
     }
@@ -422,21 +424,44 @@ function saveTabSets() {
 }
 
 windowGroups.seedActiveTabs().catch(() => {});
+restoreHandoffs().catch(() => {});
 
 async function closeTabInternal(tabId, { onlyIf, leave = false } = {}) {
   if (onlyIf && !onlyIf()) return { closed: false };
   // Probe before any detach: detaching first would leave a headed "Leave site?" box
   // as the only thing deciding a background tab's fate.
   try {
-    await assertMayLeaveUnsaved(chrome, { tabId, leave, action: "close", isAgentTab: (id) => agentTabs.has(id) });
+    await assertMayLeaveUnsaved(chrome, {
+      tabId,
+      leave,
+      action: "close",
+      isAgentTab: (id) => agentTabs.has(id),
+      hub: debuggerHub,
+    });
   } catch (err) {
     if (err?.code === "UNSAVED_WORK" || err?.code === "REFUSED") return { closed: false, unsaved: true, error: err.message };
     throw err;
   }
   if (onlyIf && !onlyIf()) return { closed: false };
   let releaseLeave = null;
-  if (leave) releaseLeave = await armLeaveDialogs(debuggerHub, tabId);
-  else await debuggerHub.detachTab(tabId);
+  if (leave) {
+    try {
+      releaseLeave = await armLeaveDialogs(debuggerHub, tabId);
+    } catch (err) {
+      return { closed: false, unsaved: true, error: err.message };
+    }
+    // Ownership can change between the probe and the close (the user claims the
+    // tab): re-check at action time so a leave never discards on a fresh claim.
+    if (!agentTabs.has(tabId)) {
+      releaseLeave();
+      await debuggerHub.detachTab(tabId).catch(() => {});
+      return {
+        closed: false,
+        unsaved: true,
+        error: `REFUSED: tab ${tabId} is no longer owned by Browser Control; refusing to close it with its unsaved work discarded.`,
+      };
+    }
+  } else await debuggerHub.detachTab(tabId);
   try {
     // Handoff state is cleared by purge (onPurgeTab) only after a real close, so a handoff
     // that starts while the detach is pending still vetoes an idle close.
@@ -517,6 +542,7 @@ function clearHandoffExpiry(entry) {
 function scheduleHandoffExpiry(tabId, entry, timeoutMs) {
   const ms = Number(timeoutMs);
   if (!Number.isFinite(ms) || ms <= 0) return;
+  entry.deadline = Date.now() + ms;
   entry.alarmName = handoffAlarmName(tabId, entry.handoffId);
   try {
     chrome.alarms?.create?.(entry.alarmName, { delayInMinutes: ms / 60_000 });
@@ -526,6 +552,94 @@ function scheduleHandoffExpiry(tabId, entry, timeoutMs) {
   entry.expiryTimer = setTimeout(() => {
     handoffClear(tabId, entry.handoffId).catch(() => {});
   }, ms);
+}
+
+/**
+ * Handoff entries persist in session storage so a service-worker restart does not
+ * lose them (the in-memory map alone did). Session storage survives worker restarts
+ * within the browser session; deadlines still bound entries across browser restarts
+ * because an elapsed deadline drops the entry on restore.
+ */
+async function persistHandoffs() {
+  try {
+    const out = {};
+    for (const [tabId, entry] of handoffTabs) {
+      out[String(tabId)] = {
+        handoffId: entry.handoffId,
+        message: entry.message,
+        origin: entry.origin,
+        notifId: entry.notifId,
+        approvalHost: entry.approvalHost ?? null,
+        previousTabId: entry.previousTabId ?? null,
+        previousWindowId: entry.previousWindowId ?? null,
+        deadline: typeof entry.deadline === "number" ? entry.deadline : null,
+      };
+    }
+    await chrome.storage.session.set({ [HANDOFFS_STORAGE_KEY]: out });
+  } catch {
+    /* persistence is best-effort; the in-memory entry still bounds this worker run */
+  }
+}
+
+/**
+ * End a handoff because its deadline passed, without restoring any tab and without
+ * broadcasting completion: nobody is waiting on it any more, and a late Continue
+ * must not move the user. Returns true when the entry was current.
+ */
+function expireHandoff(tabId, expectedHandoffId) {
+  const current = handoffTabs.get(tabId);
+  if (!current || current.handoffId !== expectedHandoffId) return false;
+  clearHandoffExpiry(current);
+  handoffTabs.delete(tabId);
+  persistHandoffs().catch(() => {});
+  if (chrome.notifications?.clear && current.notifId) {
+    try {
+      const cleared = chrome.notifications.clear(current.notifId);
+      if (cleared && typeof cleared.catch === "function") cleared.catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  }
+  chrome.tabs.sendMessage(tabId, { type: "bc:handoff-clear", handoffId: current.handoffId }).catch(() => {});
+  updateBadge();
+  return true;
+}
+
+/** Restore persisted handoffs after a worker restart; expired ones are dismissed, not revived. */
+export async function restoreHandoffs() {
+  let saved;
+  try {
+    saved = (await chrome.storage.session.get([HANDOFFS_STORAGE_KEY]))?.[HANDOFFS_STORAGE_KEY];
+  } catch {
+    return;
+  }
+  if (!saved || typeof saved !== "object") return;
+  for (const [tabIdStr, raw] of Object.entries(saved)) {
+    const tabId = Number(tabIdStr);
+    if (!Number.isInteger(tabId) || handoffTabs.has(tabId)) continue;
+    if (!raw || typeof raw.handoffId !== "string") continue;
+    const deadline = typeof raw.deadline === "number" ? raw.deadline : undefined;
+    if (deadline !== undefined && Date.now() > deadline) {
+      chrome.tabs.sendMessage(tabId, { type: "bc:handoff-clear", handoffId: raw.handoffId }).catch(() => {});
+      continue;
+    }
+    const entry = {
+      handoffId: raw.handoffId,
+      message: String(raw.message || "Complete this step in the browser, then click Continue."),
+      origin: String(raw.origin || ""),
+      notifId: raw.notifId,
+      approvalHost: raw.approvalHost ?? undefined,
+      previousTabId: raw.previousTabId ?? undefined,
+      previousWindowId: raw.previousWindowId ?? undefined,
+      deadline,
+      expiryTimer: null,
+      alarmName: null,
+    };
+    handoffTabs.set(tabId, entry);
+    if (deadline !== undefined) scheduleHandoffExpiry(tabId, entry, deadline - Date.now());
+  }
+  await persistHandoffs();
+  updateBadge();
 }
 
 /** With `approvalHost` the card has Approve and Deny for payment fields on that site instead of Continue. */
@@ -568,6 +682,7 @@ export async function handoffStart(tabId, rawMessage, rawHandoffId, approvalHost
     expanded = true;
     await sendHandoffOverlay(tabId, entry);
     scheduleHandoffExpiry(tabId, entry, handoffOpts?.timeoutMs);
+    await persistHandoffs();
   } catch (err) {
     clearHandoffExpiry(entry);
     if (handoffTabs.get(tabId) === entry) {
@@ -609,6 +724,7 @@ export async function handoffClear(tabId, expectedHandoffId) {
   }
   clearHandoffExpiry(current);
   handoffTabs.delete(tabId);
+  await persistHandoffs();
   if (chrome.notifications?.clear && current.notifId) {
     try {
       await chrome.notifications.clear(current.notifId);
@@ -661,6 +777,12 @@ export async function completeHandoff(tabId, expectedHandoffId) {
   if (typeof expectedHandoffId !== "string" || expectedHandoffId === "" || current.handoffId !== expectedHandoffId) {
     return { ok: true, completed: false };
   }
+  // Past the deadline the handoff is already over, even if the entry is still
+  // present (worker was asleep): dismiss it without completing or moving anyone.
+  if (typeof current.deadline === "number" && Date.now() > current.deadline) {
+    expireHandoff(tabId, expectedHandoffId);
+    return { ok: true, completed: false, expired: true };
+  }
   const { handoffId } = current;
   await handoffClear(tabId, handoffId);
   broadcastEventToTouched(tabId, {
@@ -690,12 +812,23 @@ export async function closeTab(tabId, leave = false) {
 
 export async function reloadTab(tabId, leave = false, bypassCache = false) {
   assertTabAllowed(tabId);
-  await assertMayLeaveUnsaved(chrome, { tabId, leave, action: "reload", isAgentTab: (id) => agentTabs.has(id) });
+  await assertMayLeaveUnsaved(chrome, {
+    tabId,
+    leave,
+    action: "reload",
+    isAgentTab: (id) => agentTabs.has(id),
+    hub: debuggerHub,
+  });
   if (!leave) {
     await chrome.tabs.reload(tabId, { bypassCache });
     return { ok: true };
   }
   const releaseLeave = await armLeaveDialogs(debuggerHub, tabId);
+  if (!agentTabs.has(tabId)) {
+    releaseLeave();
+    await debuggerHub.detachTab(tabId).catch(() => {});
+    throw new Error(`REFUSED: tab ${tabId} is no longer owned by Browser Control; refusing to reload it with its unsaved work discarded.`);
+  }
   try {
     await chrome.tabs.reload(tabId, { bypassCache });
     // Give the unload dialog a moment to reach the armed debugger handler.
@@ -1375,6 +1508,7 @@ export async function navigateTab(tabId, rawUrl, until, timeoutMs, opts = {}) {
         leave: opts.leave === true,
         action: "navigate",
         isAgentTab: (id) => agentTabs.has(id),
+        hub: debuggerHub,
       });
     }
   }
@@ -1456,7 +1590,18 @@ export async function navigateTab(tabId, rawUrl, until, timeoutMs, opts = {}) {
       // instead of Chrome showing it and bringing this tab forward. Armed before
       // the freshness check so assertReusable still judges in the same tick as
       // the update below.
-      if (opts.leave === true) releaseLeave = await armLeaveDialogs(debuggerHub, tid);
+      if (opts.leave === true) {
+        releaseLeave = await armLeaveDialogs(debuggerHub, tid);
+        // Ownership can change between the probe and the update (the user claims
+        // the tab while the debugger arms): re-check at action time.
+        if (!agentTabs.has(tid)) {
+          const err = new Error(
+            `REFUSED: tab ${tid} is no longer owned by Browser Control; refusing to navigate it with its unsaved work discarded.`,
+          );
+          err.code = "REFUSED";
+          throw err;
+        }
+      }
       await assertReusable(tid, opts);
       await chrome.tabs.update(tid, { url });
       if (!done) {

@@ -93,8 +93,8 @@ describe("browser-control operations without a browser", () => {
     expect(result.dropped).toBe(0);
   });
 
-  test("close_target refuses on the cdp backend", async () => {
+  test("close_target on the cdp backend requires a target when none is selected", async () => {
     await initialize();
-    await expect(call("close_target")).rejects.toThrow(/INPUT_INVALID:.*extension/);
+    await expect(call("close_target")).rejects.toThrow(/INPUT_INVALID: close_target requires a target/);
   });
 });

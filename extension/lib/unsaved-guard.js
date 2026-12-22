@@ -7,17 +7,10 @@
 
 /**
  * Runs inside the page. Self-contained on purpose: chrome.scripting serializes this
- * function, so it cannot close over module state. Returns reason codes only, never
- * field values.
+ * function, so it cannot close over module state. Returns counts only, never values.
  */
 export function probeUnsavedInPage() {
-  const reasons = [];
   let dirtyCount = 0;
-  try {
-    if (window.onbeforeunload) reasons.push("beforeunload-handler");
-  } catch {
-    /* cross-origin induced failure: fall through to the form check */
-  }
   const els = document.querySelectorAll("input,textarea,select");
   for (const el of els) {
     const type = String(el.type || "").toLowerCase();
@@ -32,8 +25,14 @@ export function probeUnsavedInPage() {
     }
     if (dirty) dirtyCount++;
   }
-  if (dirtyCount > 0) reasons.push("unsaved-form-fields");
-  return { probed: true, guarded: reasons.length > 0, reasons, dirtyCount };
+  let editablePresent = false;
+  for (const el of document.querySelectorAll('[contenteditable=""],[contenteditable="true"]')) {
+    if (String(el.textContent || "").trim() !== "") {
+      editablePresent = true;
+      break;
+    }
+  }
+  return { probed: true, dirtyCount, editablePresent };
 }
 
 /** Runs in the page main world. Self-contained like probeUnsavedInPage. */
@@ -45,17 +44,46 @@ export function probeBeforeUnloadHandlerInPage() {
   }
 }
 
-const UNPROBED = { probed: false, guarded: false, reasons: [], dirtyCount: 0 };
+const UNPROBED = { probed: false, guarded: false, reasons: [], dirtyCount: 0, handlerPresent: false, editablePresent: false };
+
+/** The one guarded rule, shared with src/unsaved.ts. Handler presence alone never guards. */
+export function guardedReasons(dirtyCount, editablePresent, handlerPresent) {
+  const reasons = [];
+  if (dirtyCount > 0) reasons.push("unsaved-form-fields");
+  if (handlerPresent && editablePresent) reasons.push("unsaved-editor-content");
+  return reasons;
+}
+
+/**
+ * Enumerate beforeunload listeners through the debugger hub, which sees
+ * addEventListener handlers that neither world probe can observe. Best-effort:
+ * any failure reads as no listener found. The hub keeps the attachment alive on
+ * its idle timer, so nothing is detached here.
+ */
+async function enumerateBeforeUnloadListener(hub, tabId) {
+  try {
+    await hub.ensureAttached(tabId);
+    const win = await hub.sendCommand(tabId, "Runtime.evaluate", { expression: "window", returnByValue: false });
+    const objectId = win?.result?.objectId;
+    if (!objectId) return false;
+    const listed = await hub.sendCommand(tabId, "DOMDebugger.getEventListeners", { objectId, depth: 1 });
+    return listed?.listeners?.some((l) => l.type === "beforeunload") === true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Probe one tab. Any scripting failure reads as unprobed, never as clean.
- * Two passes: the dirty-form check runs in the isolated world (invisible to the
- * page), and a handler-only check runs in the main world because an isolated
- * world cannot see a `window.onbeforeunload =` handler the page set in its own
- * world (verified in Chrome for Testing). addEventListener guards with JS-only
- * dirty state are visible in neither world and remain a known residual.
+ * Passes: dirty-form check in the isolated world (invisible to the page), a
+ * handler check in the main world (an isolated world cannot see a
+ * `window.onbeforeunload =` handler the page set in its own world; verified in
+ * Chrome for Testing), and listener enumeration through the debugger hub when
+ * one is supplied (addEventListener handlers). Guarded means: dirty fields, or
+ * editor content under a handler. A handler on a clean page does not guard.
+ * Residual: JS-only dirty state with no form/editor signal stays invisible.
  */
-export async function probeUnsaved(chromeApi = globalThis.chrome, tabId) {
+export async function probeUnsaved(chromeApi = globalThis.chrome, tabId, hub = null) {
   try {
     if (typeof chromeApi?.scripting?.executeScript !== "function") return { ...UNPROBED };
     const results = await chromeApi.scripting.executeScript({
@@ -65,25 +93,30 @@ export async function probeUnsaved(chromeApi = globalThis.chrome, tabId) {
     });
     const result = results?.[0]?.result;
     if (!result || result.probed !== true) return { ...UNPROBED };
-    const reasons = Array.isArray(result.reasons) ? result.reasons.map(String) : [];
-    let dirtyCount = Number(result.dirtyCount) || 0;
+    const dirtyCount = Number(result.dirtyCount) || 0;
+    const editablePresent = result.editablePresent === true;
+    let handlerPresent = false;
     try {
       const handlerResults = await chromeApi.scripting.executeScript({
         target: { tabId },
         world: "MAIN",
         func: probeBeforeUnloadHandlerInPage,
       });
-      if (handlerResults?.[0]?.result === true && !reasons.includes("beforeunload-handler")) {
-        reasons.push("beforeunload-handler");
-      }
+      handlerPresent = handlerResults?.[0]?.result === true;
     } catch {
       /* handler check is best-effort once the form probe succeeded */
     }
+    if (!handlerPresent && hub) {
+      handlerPresent = await enumerateBeforeUnloadListener(hub, tabId);
+    }
+    const reasons = guardedReasons(dirtyCount, editablePresent, handlerPresent);
     return {
       probed: true,
       guarded: reasons.length > 0,
       reasons,
       dirtyCount,
+      handlerPresent,
+      editablePresent,
     };
   } catch {
     return { ...UNPROBED };
@@ -145,9 +178,9 @@ export function unsavedDecision({ probe, leave = false, agentOwned = false, tabI
 /** Probe + decide in one call. Throws a coded error when the action must stop. */
 export async function assertMayLeaveUnsaved(
   chromeApi,
-  { tabId, leave = false, action = "navigate", isAgentTab = () => false },
+  { tabId, leave = false, action = "navigate", isAgentTab = () => false, hub = null },
 ) {
-  const probe = await probeUnsaved(chromeApi, tabId);
+  const probe = await probeUnsaved(chromeApi, tabId, hub);
   const decision = unsavedDecision({ probe, leave, agentOwned: isAgentTab(tabId) === true, tabId, action });
   if (!decision.allow) throw codedError(decision.code, decision.message);
   return probe;
@@ -156,19 +189,24 @@ export async function assertMayLeaveUnsaved(
 /**
  * Arm the debugger dialog path for an explicit leave: attach (the hub enables Page on
  * attach), then auto-accept only beforeunload dialogs so Chrome shows no box and the
- * background tab is not brought forward. Returns an unsubscribe function. If the
- * debugger cannot attach, the returned function is a no-op and the caller's action
- * proceeds the ordinary way.
+ * background tab is not brought forward. Returns an unsubscribe function. If arming
+ * fails for any reason this throws a coded REFUSED error instead of letting the caller
+ * proceed blind into a possible Chrome UI box.
  */
 export async function armLeaveDialogs(hub, tabId) {
+  let unsubscribe;
   try {
     await hub.ensureAttached(tabId);
-  } catch {
-    return () => {};
+    unsubscribe = hub.subscribeDialogOpening(tabId, (info) => {
+      if (info?.type !== "beforeunload") return;
+      hub.sendCommand(tabId, "Page.handleJavaScriptDialog", { accept: true }, { allowWhileDialog: true }).catch(() => {});
+    });
+  } catch (err) {
+    throw codedError(
+      "REFUSED",
+      `REFUSED: could not arm dialog handling for tab ${tabId} (${err?.message || err}); refusing to leave it blind. ` +
+        `Save or discard the work on the page yourself, then retry.`,
+    );
   }
-  const unsubscribe = hub.subscribeDialogOpening(tabId, (info) => {
-    if (info?.type !== "beforeunload") return;
-    hub.sendCommand(tabId, "Page.handleJavaScriptDialog", { accept: true }, { allowWhileDialog: true }).catch(() => {});
-  });
   return typeof unsubscribe === "function" ? unsubscribe : () => {};
 }

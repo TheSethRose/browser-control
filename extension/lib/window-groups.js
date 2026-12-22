@@ -656,6 +656,10 @@ export function createWindowGroups({
       if (userMoved) return false;
       if (typeof restoreTabId !== "number" || typeof targetWindowId !== "number") return true;
       const activeTabs = (await chromeApi.tabs.query({ active: true, windowId: targetWindowId }).catch(() => [])) || [];
+      // The user can move while the query is in flight; the listener above records
+      // it even though the query result is stale. Re-check after the await, before
+      // the caller makes its restoring move in the same tick.
+      if (userMoved) return false;
       const activeId = activeTabs.find((t) => typeof t.id === "number")?.id;
       return (
         activeId === undefined || activeId === restoreTabId || activeId === tabId || activeId === sourceTabId
