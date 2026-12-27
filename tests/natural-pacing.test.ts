@@ -688,7 +688,7 @@ describe("text --scroll pace", () => {
   });
 
   test("helpers v16 ship the attach-free chars reader, stay plain JavaScript, and match the extension copy", () => {
-    expect(PAGE_HELPERS_VERSION).toBe(16);
+    expect(PAGE_HELPERS_VERSION).toBe(17);
     expect(PAGE_HELPERS_SOURCE).toContain("scrollRead, text, chars,");
     expect(PAGE_HELPERS_SOURCE).toContain("opts.scrollPace");
     expect(PAGE_HELPERS_SOURCE).toContain("planOf('glides')");

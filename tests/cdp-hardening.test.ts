@@ -210,7 +210,7 @@ describe("safety: boundaries, control escaping, Luhn masking, remedies, and typo
 
 describe("page-helpers v7 DOM upgrades", () => {
   test("VERSION is bumped to 13 and parses cleanly", () => {
-    expect(PAGE_HELPERS_VERSION).toBe(16);
+    expect(PAGE_HELPERS_VERSION).toBe(17);
     expect(() => new Function(PAGE_HELPERS_SOURCE)).not.toThrow();
   });
 
