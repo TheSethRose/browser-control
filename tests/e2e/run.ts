@@ -232,6 +232,8 @@ async function onPage<T>(
 }
 
 // ---- main ----
+const BC_EXT_ID = "gdoaemlogkgnnojmjcgjfaphohadilcf";
+
 async function main(): Promise<number> {
   const shard = process.env[SHARD_ENV];
   const selected = selectSections(shard);
@@ -783,7 +785,6 @@ async function main(): Promise<number> {
         // simulated in-session by a helper extension disabling then re-enabling Browser Control
         // (chrome.runtime.reload() leaves the MV3 worker dead in Chrome for Testing): tab ids and
         // groups persist, chrome.storage.session is wiped, storage.local is kept.
-        const BC_EXT_ID = "gdoaemlogkgnnojmjcgjfaphohadilcf";
         const RELOADER_EXT_ID = "ppmbnlpbgdgnhnglbhoomjflelganhpg"; // from the fixture manifest key
         const tabOf = (out: string) => /"targetId":"(extension:[^"]+)"/.exec(out)?.[1] ?? "";
         const numericId = (target: string) => Number(/:(\d+)$/.exec(target)?.[1] ?? -1);
@@ -1106,7 +1107,7 @@ async function main(): Promise<number> {
         const pendingRead = bc(["text"], 60_000);
         await sleep(1200);
         const sw = ((await devtools.send("Target.getTargets")).targetInfos as Array<{ type: string; url: string; targetId: string }>).find(
-          (x) => x.type === "service_worker" && x.url.startsWith("chrome-extension://"),
+          (x) => x.type === "service_worker" && x.url.startsWith(`chrome-extension://${BC_EXT_ID}`),
         );
         let updated = "no extension service worker";
         if (sw) {
