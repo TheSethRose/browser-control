@@ -139,6 +139,40 @@ is_target_id() {
   [[ "$s" =~ ^[0-9A-Fa-f]{32}$ ]]
 }
 
+# True for one extension targetId token (the extension part of is_target_id above).
+is_extension_token() {
+  [[ "${1:-}" =~ ^extension:([0-9]+|[A-Za-z0-9][A-Za-z0-9-]*:[0-9]+)(@[0-9]+)?$ ]]
+}
+
+# True for one control ref token, mirroring parseLocator in src/page-helpers.ts:
+# e12, a41, or f2:e5, each with an optional leading @.
+is_ref_token() {
+  [[ "${1:-}" =~ ^@?(e[0-9]+|a[0-9]+|f[0-9]+:e[0-9]+)$ ]]
+}
+
+# True when any whitespace-separated word in $1 is an extension targetId token.
+# read -ra splits without glob expansion, so a label like "*" stays one word.
+slot_has_extension_token() {
+  local s="${1:-}" w
+  local -a words=()
+  [[ -n "$s" ]] || return 1
+  read -ra words <<<"$s" || true
+  [[ ${#words[@]} -gt 0 ]] || return 1
+  for w in "${words[@]}"; do is_extension_token "$w" && return 0; done
+  return 1
+}
+
+# True when any whitespace-separated word in $1 is a control ref token.
+slot_has_ref_token() {
+  local s="${1:-}" w
+  local -a words=()
+  [[ -n "$s" ]] || return 1
+  read -ra words <<<"$s" || true
+  [[ ${#words[@]} -gt 0 ]] || return 1
+  for w in "${words[@]}"; do is_ref_token "$w" && return 0; done
+  return 1
+}
+
 # True when a one-line backend order value names `$2` (extension, cdp). Stays bash 3.2 clean.
 order_has() {
   local tok
@@ -473,6 +507,48 @@ case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | ty
 *) args=("$@") ;;
 esac
 arg() { printf '%s' "${args[$1]:-}"; }
+
+# Fail fast on a swapped targetId, before any daemon request (so no backend is selected and
+# Chrome never gets a remote-debugging prompt): a bot that passes [targetId] first instead of
+# last (click extension:123 e14) would otherwise make the parser read the ref as a CDP
+# targetId, skip the extension backend, and hang. One shared check, driven by this slot
+# table: lead slots (the ref/label slot, or the first argument) must not hold an extension
+# token, and the trailing target slot must not hold a ref token. Free-text slots (type text,
+# dialog prompt text, handoff message, select option, upload path) and subcommand slots are
+# never lead slots, so their content is unchanged. Commands with no targetId (read-urls,
+# notes, flow, pace, timing) are not listed.
+swap_ext_slots=()
+swap_target_slot=-1
+case "$cmd" in
+  eval | nav | query | key | script) swap_ext_slots=(0); swap_target_slot=1 ;;
+  click | hover)
+    if [[ -n "$xy" ]]; then swap_target_slot=0; else swap_ext_slots=(0); swap_target_slot=1; fi ;;
+  type)
+    if [[ "$focused" == true ]]; then swap_target_slot=1; else swap_ext_slots=(0); swap_target_slot=2; fi ;;
+  select | upload) swap_ext_slots=(0); swap_target_slot=2 ;;
+  drag) swap_ext_slots=(0 1); swap_target_slot=2 ;;
+  value | styles) swap_ext_slots=(0); swap_target_slot=1 ;;
+  fill | do) swap_ext_slots=(0); swap_target_slot=1 ;;
+  handoff) swap_target_slot=1 ;;
+  dialog)
+    if [[ "$(arg 0)" == dismiss ]]; then swap_target_slot=1;
+    elif [[ ${#args[@]} -ge 3 ]]; then swap_target_slot=2; fi ;;
+  recipe)
+    swap_ext_slots=(1)
+    if [[ "$(arg 0)" == save ]]; then swap_ext_slots=(1 2); swap_target_slot=3; else swap_target_slot=2; fi ;;
+  close | snap | text | form | ocr | emulate | wait | shot | issues | perf | solve_captcha | verdict | health)
+    swap_target_slot=0 ;;
+esac
+if [[ ${#swap_ext_slots[@]} -gt 0 ]]; then
+  for i in "${swap_ext_slots[@]}"; do
+    if slot_has_extension_token "${args[$i]:-}"; then
+      fail INPUT_INVALID "browser-control-daemon $cmd: [targetId] goes last, after the ref/label (got the extension targetId first, e.g. $cmd e14 extension:123)"
+    fi
+  done
+fi
+if [[ $swap_target_slot -ge 0 ]] && slot_has_ref_token "${args[$swap_target_slot]:-}"; then
+  fail INPUT_INVALID "browser-control-daemon $cmd: [targetId] goes last, after the ref/label (the last argument looks like a ref such as e14, not a targetId)"
+fi
 
 query() {
   local q=""
