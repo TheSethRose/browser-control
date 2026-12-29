@@ -1,5 +1,5 @@
 (() => {
-  const VERSION = 16;
+  const VERSION = 17;
   if (globalThis.__bc && globalThis.__bc.v === VERSION) return;
 
   const INTERACTIVE = [
@@ -1993,3 +1993,5 @@
     configurable: true, enumerable: false,
   });
 })();
+// Chrome files page warnings raised while this script runs (a bad web font, say) under the script's URL; this name keeps them off the extension's Errors page.
+//# sourceURL=browser-control-page-helpers.js

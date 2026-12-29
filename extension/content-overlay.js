@@ -473,3 +473,5 @@
     return false;
   });
 })();
+// Chrome files page warnings raised while this script runs (a bad web font, say) under the script's URL; this name keeps them off the extension's Errors page.
+//# sourceURL=browser-control-content-overlay.js

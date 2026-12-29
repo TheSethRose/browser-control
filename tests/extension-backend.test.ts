@@ -2549,6 +2549,40 @@ describe("relay handshake tracking, fix lines, and timeout", () => {
     expect(backend.hasActive?.()).toBe(true);
     expect(cdpLog).toEqual([]);
   });
+
+  test("target requests for probe_unsaved, arm_leave, disarm_leave, and handoff_expire reach the extension with a numeric tabId", async () => {
+    const token = randomBytes(32).toString("hex");
+    const backend = createExtensionBackend({ ...allocPortWindow(), token, waitConnectMs: 1_000, registerGlobal: true });
+    disposables.push(backend);
+    await backend.start!();
+    const received: Array<{ op: string; tabId: unknown }> = [];
+    await connectMockExtension(backend.getPort()!, token, (op, params) => {
+      received.push({ op, tabId: params["tabId"] });
+      if (op === "probe_unsaved") return { probe: { probed: true }, agentOwned: true };
+      return { ok: true, expired: false };
+    });
+    const extRequest = (globalThis as Record<symbol, unknown>)[Symbol.for("browser-control.extension-request")] as (
+      op: string,
+      params?: Record<string, unknown>,
+    ) => Promise<unknown>;
+    expect(typeof extRequest).toBe("function");
+    const savedBackends = process.env["BROWSER_CONTROL_BACKENDS"];
+    process.env["BROWSER_CONTROL_BACKENDS"] = "extension";
+    try {
+      for (const op of ["probe_unsaved", "arm_leave", "disarm_leave", "handoff_expire"]) {
+        await extRequest(op, { targetId: "extension:42", handoffId: "h-1" });
+      }
+    } finally {
+      if (savedBackends === undefined) delete process.env["BROWSER_CONTROL_BACKENDS"];
+      else process.env["BROWSER_CONTROL_BACKENDS"] = savedBackends;
+    }
+    expect(received).toEqual([
+      { op: "probe_unsaved", tabId: 42 },
+      { op: "arm_leave", tabId: 42 },
+      { op: "disarm_leave", tabId: 42 },
+      { op: "handoff_expire", tabId: 42 },
+    ]);
+  });
 });
 
 describe("pacing decisions over the relay", () => {

@@ -40,7 +40,9 @@ import {
 import { toCsv } from "../src/script";
 import {
   CdpConnection,
+  clearOwnedCdpTargets,
   isBlockedCdpMethod,
+  isOwnedCdpTarget,
   type WebSocketLike,
 } from "../src/session";
 
@@ -93,6 +95,29 @@ describe("CDP session hardening", () => {
     await expect(conn.call("Page.crash", {})).rejects.toThrow("REFUSED");
     expect(sock.sent.some((m) => m.method === "Browser.close" || m.method === "Page.crash")).toBe(false);
     conn.close();
+  });
+
+  test("tracks targets created through this connection as owned, and forgets closed ones", async () => {
+    clearOwnedCdpTargets();
+    let sock!: FakeSocket;
+    const conn = new CdpConnection({
+      createWebSocket: () => {
+        sock = new FakeSocket();
+        queueMicrotask(() => sock.open());
+        return sock;
+      },
+    });
+    await conn.connect({ wsUrl: "ws://fake" });
+    sock.auto["Target.createTarget"] = { targetId: "OWNED-T1" };
+    sock.auto["Target.closeTarget"] = { success: true };
+    expect(isOwnedCdpTarget("OWNED-T1")).toBe(false);
+    await conn.call("Target.createTarget", { url: "about:blank", background: true });
+    expect(isOwnedCdpTarget("OWNED-T1")).toBe(true);
+    expect(isOwnedCdpTarget("SOMEONE-ELSES-TAB")).toBe(false);
+    await conn.call("Target.closeTarget", { targetId: "OWNED-T1" });
+    expect(isOwnedCdpTarget("OWNED-T1")).toBe(false);
+    conn.close();
+    clearOwnedCdpTargets();
   });
 
   test("fails immediately on Inspector.targetCrashed and allows Page.reload to recover", async () => {
@@ -185,7 +210,7 @@ describe("safety: boundaries, control escaping, Luhn masking, remedies, and typo
 
 describe("page-helpers v7 DOM upgrades", () => {
   test("VERSION is bumped to 13 and parses cleanly", () => {
-    expect(PAGE_HELPERS_VERSION).toBe(16);
+    expect(PAGE_HELPERS_VERSION).toBe(17);
     expect(() => new Function(PAGE_HELPERS_SOURCE)).not.toThrow();
   });
 

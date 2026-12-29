@@ -768,7 +768,17 @@ export function registerExtensionBcCall(fn: BcCallFn | undefined): void {
 }
 
 const EXTENSION_REQUEST_SYMBOL = Symbol.for("browser-control.extension-request");
-const TARGET_REQUEST_OPS = new Set(["handoff_start", "handoff_clear", "approval_start", "resolve_bc_node", "list_frames"]);
+const TARGET_REQUEST_OPS = new Set([
+  "handoff_start",
+  "handoff_clear",
+  "handoff_expire",
+  "approval_start",
+  "resolve_bc_node",
+  "list_frames",
+  "probe_unsaved",
+  "arm_leave",
+  "disarm_leave",
+]);
 const EXTENSION_DISABLED_MSG = "INPUT_INVALID: the extension backend is disabled; run: extension enable";
 
 export type ExtensionRequestFn = (
@@ -2030,7 +2040,7 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
           const res = (await requestOnLink(
             resolved.link,
             "close_tab",
-            { tabId: resolved.tabId },
+            { tabId: resolved.tabId, ...(input["leave"] === true ? { leave: true } : {}) },
             timeoutMs ?? DEFAULT_REQ_TIMEOUT_MS,
           )) as { ok?: boolean; closed?: boolean };
           if (
@@ -2129,6 +2139,9 @@ export function createExtensionBackend(options: ExtensionBackendOptions = {}): E
               url,
               until,
               ...(newWindow ? { newWindow: true } : {}),
+              ...(input["leave"] === true ? { leave: true } : {}),
+              ...(input["probed"] === true ? { probed: true } : {}),
+              ...(input["preArmed"] === true ? { preArmed: true } : {}),
               ...(keepOpen ? { keepOpen: true } : {}),
               ...(newTab ? { newTab: true } : {}),
               ...(sessionKey ? { sessionKey } : {}),

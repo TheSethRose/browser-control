@@ -6,6 +6,8 @@
  */
 import type { InvokeResult } from "@agent-software/core";
 import type { ElementStep } from "./page-helpers";
+import { isOwnedCdpTarget } from "./session";
+import { parseUnsavedProbe, UNSAVED_PROBE_EXPRESSION, unsavedRefusal } from "./unsaved";
 
 type Json = Record<string, unknown>;
 type Invoker = (operation: string, input?: Json) => Promise<InvokeResult>;
@@ -235,7 +237,46 @@ export async function inspectPerf(invoke: Invoker, input: Json, targetId?: strin
   });
   if (!start.ok) return start;
   try {
-    if (reload) await cdp("Page.reload", { ignoreCache: false });
+    if (reload) {
+      // Perf reload unloads the page too: same unsaved-work stop as nav. With
+      // leave:true, a dialog-blocked reload is retried once after accepting the
+      // beforeunload dialog through CDP, so no box is shown.
+      const leave = input["leave"] === true;
+      const agentOwned = isOwnedCdpTarget(targetId);
+      const probeRes = await cdp("Runtime.evaluate", { expression: UNSAVED_PROBE_EXPRESSION, returnByValue: true });
+      const probeValue = probeRes.ok ? ((probeRes.data as Json | undefined)?.["result"] as Json | undefined)?.["value"] : undefined;
+      const refusal = unsavedRefusal(parseUnsavedProbe(probeValue), "reload", leave, agentOwned);
+      if (refusal) return failure("EXECUTION_FAILED", refusal);
+      if (leave && agentOwned) {
+        await invoke("read_events", {
+          method: "Page.javascriptDialogOpening",
+          limit: 1000,
+          clear: true,
+          ...(targetId ? { targetId } : {}),
+        }).catch(() => undefined);
+      }
+      let reloaded = await cdp("Page.reload", { ignoreCache: false });
+      // Accept only an actual beforeunload dialog event, type-checked from the
+      // event itself, and only for leave on an owned tab. Error text is never
+      // evidence: a lookalike message with no such event accepts nothing, and
+      // any other dialog stays the caller's to answer with the dialog command.
+      if (!reloaded.ok && leave && agentOwned) {
+        const dialog = await invoke("wait_for_event", {
+          method: "Page.javascriptDialogOpening",
+          timeoutMs: 1_500,
+          consumeBuffer: true,
+          ...(targetId ? { targetId } : {}),
+        }).catch(() => undefined);
+        const eventParams = dialog?.ok
+          ? (((dialog.data as Json | undefined)?.["event"] as Json | undefined)?.["params"] as Json | undefined)
+          : undefined;
+        if (dialog?.ok && (dialog.data as Json)?.["found"] === true && eventParams?.["type"] === "beforeunload") {
+          await cdp("Page.handleJavaScriptDialog", { accept: true }).catch(() => undefined);
+          reloaded = await cdp("Page.reload", { ignoreCache: false });
+        }
+      }
+      if (!reloaded.ok) return reloaded;
+    }
     await sleep(durationMs);
   } finally {
     await cdp("Tracing.end").catch(() => {});

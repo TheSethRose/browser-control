@@ -506,6 +506,13 @@ test("the extension pins the same page-helpers VERSION the relay expects", async
   expect(Number(/^const PAGE_HELPERS_VERSION = (\d+);$/m.exec(bg)?.[1])).toBe(PAGE_HELPERS_VERSION);
 });
 
+test("injected scripts are named so Chrome keeps page warnings off the extension's Errors page", async () => {
+  for (const name of ["page-helpers", "content-overlay"]) {
+    const src = await Bun.file(new URL(`../extension/${name}.js`, import.meta.url)).text();
+    expect(src.trimEnd().split("\n").at(-1)).toBe(`//# sourceURL=browser-control-${name}.js`);
+  }
+});
+
 test("S2: a frame keeps recent ownership tags so overlapping lookups don't erase each other's", async () => {
   const src = await Bun.file(new URL("../src/page-helpers.js.txt", import.meta.url)).text();
   const parent = {};

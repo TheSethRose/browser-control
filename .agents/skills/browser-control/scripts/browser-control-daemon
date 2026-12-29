@@ -10,6 +10,8 @@
 #                                     window; --keep-open keeps the tab past idle cleanup
 #                                     Without a targetId it reuses this agent session's last tab;
 #                                     --new-tab opens a new one. BROWSER_CONTROL_SESSION names the session
+#                                     --leave (nav and close) discards unsaved work on an agent tab
+#                                     instead of stopping with UNSAVED_WORK; never works on other tabs
 #   close [targetId]                  close an agent-opened extension tab (active tab if omitted)
 #   eval '<js>'                       run JavaScript, print its value ('-' reads stdin)
 #   call <op> ['<json>']              any operation, JSON in and out
@@ -135,6 +137,40 @@ is_target_id() {
   local s="${1:-}"
   [[ "$s" =~ ^(extension:[A-Za-z0-9][A-Za-z0-9-]*:[0-9]+|extension:[0-9]+)(@[0-9]+)?$ ]] && return 0
   [[ "$s" =~ ^[0-9A-Fa-f]{32}$ ]]
+}
+
+# True for one extension targetId token (the extension part of is_target_id above).
+is_extension_token() {
+  [[ "${1:-}" =~ ^extension:([0-9]+|[A-Za-z0-9][A-Za-z0-9-]*:[0-9]+)(@[0-9]+)?$ ]]
+}
+
+# True for one control ref token, mirroring parseLocator in src/page-helpers.ts:
+# e12, a41, or f2:e5, each with an optional leading @.
+is_ref_token() {
+  [[ "${1:-}" =~ ^@?(e[0-9]+|a[0-9]+|f[0-9]+:e[0-9]+)$ ]]
+}
+
+# True when any whitespace-separated word in $1 is an extension targetId token.
+# read -ra splits without glob expansion, so a label like "*" stays one word.
+slot_has_extension_token() {
+  local s="${1:-}" w
+  local -a words=()
+  [[ -n "$s" ]] || return 1
+  read -ra words <<<"$s" || true
+  [[ ${#words[@]} -gt 0 ]] || return 1
+  for w in "${words[@]}"; do is_extension_token "$w" && return 0; done
+  return 1
+}
+
+# True when any whitespace-separated word in $1 is a control ref token.
+slot_has_ref_token() {
+  local s="${1:-}" w
+  local -a words=()
+  [[ -n "$s" ]] || return 1
+  read -ra words <<<"$s" || true
+  [[ ${#words[@]} -gt 0 ]] || return 1
+  for w in "${words[@]}"; do is_ref_token "$w" && return 0; done
+  return 1
 }
 
 # True when a one-line backend order value names `$2` (extension, cdp). Stays bash 3.2 clean.
@@ -394,7 +430,7 @@ find=""; within=""; max=""; until=""; xy=""; ref_flag=""; to=""; out_path=""
 wait_text=""; wait_selector=""; wait_url=""; timeout=""
 filter=""; limit=""; fields=""; concurrency=""; side=""; duration=""; kind=""; properties=""; site=""
 browser=""; viewport=""; color_scheme=""; ua=""; mobile=false; reduced_motion=false; offline=false; reset_flag=false
-max_time=""; new_window=""; keep_open=""; new_tab=""
+max_time=""; new_window=""; keep_open=""; new_tab=""; leave_flag=""
 no_paste=""; last=""; json_out=""
 params_list=(); where_list=()
 args=()
@@ -451,6 +487,9 @@ case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | ty
         [[ "$cmd" == nav ]] || fail INPUT_INVALID "unknown flag: $1 ($1 works only with nav)"
         case "$1" in --new-window) new_window=1 ;; --new-tab) new_tab=1 ;; *) keep_open=1 ;; esac
         shift ;;
+      --leave)
+        [[ "$cmd" == nav || "$cmd" == close ]] || fail INPUT_INVALID "unknown flag: $1 (--leave works only with nav and close)"
+        leave_flag=1; shift ;;
       --no-paste)
         [[ "$cmd" == type || "$cmd" == fill || "$cmd" == do ]] || fail INPUT_INVALID "unknown flag: $1 (--no-paste works only with type, fill and do)"
         no_paste=1; shift ;;
@@ -468,6 +507,48 @@ case "$cmd" in snap | text | form | query | read-urls | ocr | click | hover | ty
 *) args=("$@") ;;
 esac
 arg() { printf '%s' "${args[$1]:-}"; }
+
+# Fail fast on a swapped targetId, before any daemon request (so no backend is selected and
+# Chrome never gets a remote-debugging prompt): a bot that passes [targetId] first instead of
+# last (click extension:123 e14) would otherwise make the parser read the ref as a CDP
+# targetId, skip the extension backend, and hang. One shared check, driven by this slot
+# table: lead slots (the ref/label slot, or the first argument) must not hold an extension
+# token, and the trailing target slot must not hold a ref token. Free-text slots (type text,
+# dialog prompt text, handoff message, select option, upload path) and subcommand slots are
+# never lead slots, so their content is unchanged. Commands with no targetId (read-urls,
+# notes, flow, pace, timing) are not listed.
+swap_ext_slots=()
+swap_target_slot=-1
+case "$cmd" in
+  eval | nav | query | key | script) swap_ext_slots=(0); swap_target_slot=1 ;;
+  click | hover)
+    if [[ -n "$xy" ]]; then swap_target_slot=0; else swap_ext_slots=(0); swap_target_slot=1; fi ;;
+  type)
+    if [[ "$focused" == true ]]; then swap_target_slot=1; else swap_ext_slots=(0); swap_target_slot=2; fi ;;
+  select | upload) swap_ext_slots=(0); swap_target_slot=2 ;;
+  drag) swap_ext_slots=(0 1); swap_target_slot=2 ;;
+  value | styles) swap_ext_slots=(0); swap_target_slot=1 ;;
+  fill | do) swap_ext_slots=(0); swap_target_slot=1 ;;
+  handoff) swap_target_slot=1 ;;
+  dialog)
+    if [[ "$(arg 0)" == dismiss ]]; then swap_target_slot=1;
+    elif [[ ${#args[@]} -ge 3 ]]; then swap_target_slot=2; fi ;;
+  recipe)
+    swap_ext_slots=(1)
+    if [[ "$(arg 0)" == save ]]; then swap_ext_slots=(1 2); swap_target_slot=3; else swap_target_slot=2; fi ;;
+  close | snap | text | form | ocr | emulate | wait | shot | issues | perf | solve_captcha | verdict | health)
+    swap_target_slot=0 ;;
+esac
+if [[ ${#swap_ext_slots[@]} -gt 0 ]]; then
+  for i in "${swap_ext_slots[@]}"; do
+    if slot_has_extension_token "${args[$i]:-}"; then
+      fail INPUT_INVALID "browser-control-daemon $cmd: [targetId] goes last, after the ref/label (got the extension targetId first, e.g. $cmd e14 extension:123)"
+    fi
+  done
+fi
+if [[ $swap_target_slot -ge 0 ]] && slot_has_ref_token "${args[$swap_target_slot]:-}"; then
+  fail INPUT_INVALID "browser-control-daemon $cmd: [targetId] goes last, after the ref/label (the last argument looks like a ref such as e14, not a targetId)"
+fi
 
 query() {
   local q=""
@@ -516,18 +597,20 @@ case "$cmd" in
     run POST "eval$(query "$(arg 1)")" "$(body "$(arg 0)")"
     ;;
   nav)
-    [[ -n "$(arg 0)" ]] || fail INPUT_INVALID "usage: browser-control-daemon nav <url> [targetId] [--snap] [--until load] [--new-window] [--new-tab] [--keep-open] [--fast]"
+    [[ -n "$(arg 0)" ]] || fail INPUT_INVALID "usage: browser-control-daemon nav <url> [targetId] [--snap] [--until load] [--new-window] [--new-tab] [--keep-open] [--leave] [--fast]"
     extra=""; [[ -z "$snap" ]] || extra="snap=1"
     [[ "$until" != "load" ]] || extra="${extra:+$extra&}until=load"
     [[ -z "$new_window" ]] || extra="${extra:+$extra&}new_window=1"
     [[ -z "$keep_open" ]] || extra="${extra:+$extra&}keep_open=1"
     [[ -z "$new_tab" ]] || extra="${extra:+$extra&}new_tab=1"
+    [[ -z "$leave_flag" ]] || extra="${extra:+$extra&}leave=1"
     [[ "$fast" != true ]] || extra="${extra:+$extra&}fast=1"
     run POST "nav$(query "$(arg 1)" "$extra")" "$(arg 0)"
     ;;
   tabs | ops) run GET "$cmd" ;;
   close)
-    run POST "close$(query "$(arg 0)")" ''
+    extra=""; [[ -z "$leave_flag" ]] || extra="leave=1"
+    run POST "close$(query "$(arg 0)" "$extra")" ''
     ;;
   snap)
     input='{"all":'"$all"',"ax":'"$ax"',"full":'"$full"

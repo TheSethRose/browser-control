@@ -15,6 +15,9 @@ const REPO = resolve(import.meta.dir, "../..");
 const FIXTURES = join(import.meta.dir, "fixtures");
 // A second test extension whose menu behaves like Bitwarden's. Its content script runs only on /login.
 const PASSWORD_MANAGER = join(FIXTURES, "password-manager");
+// A third test extension that only toggles Browser Control off/on (management API), simulating
+// an in-session extension reload for the tab-ownership-reload section.
+const EXTENSION_RELOADER = join(FIXTURES, "extension-reloader");
 const WRAPPER = join(REPO, ".agents/skills/browser-control/scripts/browser-control-daemon");
 const CFT_BINARY = "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
 
@@ -229,6 +232,8 @@ async function onPage<T>(
 }
 
 // ---- main ----
+const BC_EXT_ID = "gdoaemlogkgnnojmjcgjfaphohadilcf";
+
 async function main(): Promise<number> {
   const shard = process.env[SHARD_ENV];
   const selected = selectSections(shard);
@@ -383,7 +388,9 @@ async function main(): Promise<number> {
         const path = new URL(req.url).pathname;
         navLog.push({ path, t: Date.now() });
         if (path === "/form") return new Response(read("form.html"), html);
+        if (path === "/unsaved") return new Response(read("unsaved.html"), html);
         if (path === "/busy") return new Response("<!doctype html><title>E2E Busy</title><p>busy page</p>", html);
+        if (path === "/clean") return new Response("<!doctype html><title>E2E Clean</title><p>clean page</p>", html);
         // Keeps the form page loading for 3 s after DOMContentLoaded, as slow trackers do on real sites.
         if (path === "/slow.png") return sleep(3000).then(() => new Response(PIXEL, { headers: { "content-type": "image/png" } }));
         if (path === "/challenge") return new Response(read("challenge.html"), { ...html, status: 403 });
@@ -420,8 +427,8 @@ async function main(): Promise<number> {
         "--use-mock-keychain",
         "--password-store=basic",
         `--user-data-dir=${profile}`,
-        `--load-extension=${ext},${PASSWORD_MANAGER}`,
-        `--disable-extensions-except=${ext},${PASSWORD_MANAGER}`,
+        `--load-extension=${ext},${PASSWORD_MANAGER},${EXTENSION_RELOADER}`,
+        `--disable-extensions-except=${ext},${PASSWORD_MANAGER},${EXTENSION_RELOADER}`,
         "--remote-debugging-port=0",
         "--window-size=1200,900",
         "--no-first-run",
@@ -487,7 +494,7 @@ async function main(): Promise<number> {
       fillMs.push(Date.now() - t0);
       const got = await evalJs(readBack);
       record(`natural-fill-fresh-${run}`, formTab !== "" && !/FAILED|STOPPED/.test(out) && got.includes(want), `${got} :: ${out}`);
-      if (formTab) await bc(["close", formTab]);
+      if (formTab) await bc(["close", "--leave", formTab]); // filled form: cleanup discards it on purpose
       if (`natural-fill-${run}` === lastFill) console.log(`TIMING natural-fill-fresh ms=${fillMs.join(",")}`);
     };
 
@@ -651,7 +658,7 @@ async function main(): Promise<number> {
           ["modal-over-card", "?at=over-card&modal=1"],
         ] as const) {
           const url = `${base}/login${query}`;
-          await bc(["nav", url]);
+          await bc(["nav", url, "--leave"]); // previous page may hold typed/filled residue by design
           const pending = bc(["handoff", `E2E password manager ${name}`, "--timeout", "30"], 60_000);
           await onPage(devtools, url, async ({ evaluate, click }) => {
             const state = () => evaluate("__menuState()");
@@ -702,7 +709,7 @@ async function main(): Promise<number> {
           const done = await pending;
           record(`handoff-pm-${name}-done`, /handoff: done/.test(done), done);
         }
-        await check("handoff-pm-tab-usable", ["nav", `${base}/`], /E2E Fixture/);
+        await check("handoff-pm-tab-usable", ["nav", `${base}/`, "--leave"], /E2E Fixture/);
       },
       "restricted-page": async () => {
         // Restricted chrome:// page refuses with EXTENSION_ONLY and never connects to CDP.
@@ -744,6 +751,140 @@ async function main(): Promise<number> {
           tabsAfterClose === tabsBeforeClose - 1 && openedId !== "" && !tabsAfterCloseList.includes(openedId),
           `before=${tabsBeforeClose} after=${tabsAfterClose} id=${openedId}`,
         );
+      },
+      "unsaved-nav": async () => {
+        // A half-filled form stops nav and close with UNSAVED_WORK (no Leave-site box,
+        // no navigation); --leave discards on agent-opened tabs only.
+        const tabOf = (out: string) => /"targetId":"(extension:[^"]+)"/.exec(out)?.[1] ?? "";
+        await bc(["call", "clear_target"]);
+        const openOut = await bc(["nav", `${base}/unsaved`, "--new-tab"]);
+        const tab = tabOf(openOut);
+        record("unsaved-tab-opened", tab !== "", openOut);
+        await check("unsaved-type", ["type", "Full name", "Ada"], /delivered|typed/);
+        const refused = await bc(["nav", `${base}/`, tab]);
+        record("unsaved-nav-refused", /UNSAVED_WORK/.test(refused), refused);
+        const stayed = await evalJs("location.pathname + ' ' + document.getElementById('u-name').value");
+        record("unsaved-nav-stayed", stayed.includes("/unsaved Ada"), stayed);
+        const left = await bc(["nav", `${base}/`, "--leave", tab]);
+        record("unsaved-nav-leave", /E2E Fixture/.test(left), left);
+        if (tab) await bc(["close", tab]);
+
+        const open2 = await bc(["nav", `${base}/unsaved`, "--new-tab"]);
+        const tab2 = tabOf(open2);
+        await bc(["type", "Full name", "Ada"]);
+        const refusedClose = await bc(["close", tab2]);
+        record("unsaved-close-refused", /UNSAVED_WORK/.test(refusedClose), refusedClose);
+        const tabsAfterRefused = await bc(["tabs"]);
+        record("unsaved-close-stayed", tab2 !== "" && tabsAfterRefused.includes(tab2), tabsAfterRefused);
+        const leftClose = await bc(["close", "--leave", tab2]);
+        record("unsaved-close-leave", /closed/.test(leftClose), leftClose);
+      },
+      "tab-ownership-reload": async () => {
+        // Item 138: agent-tab ownership (the --leave/close gate) must survive a daemon restart
+        // and an extension reload, and must never extend to a tab the user opened. The reload is
+        // simulated in-session by a helper extension disabling then re-enabling Browser Control
+        // (chrome.runtime.reload() leaves the MV3 worker dead in Chrome for Testing): tab ids and
+        // groups persist, chrome.storage.session is wiped, storage.local is kept.
+        const RELOADER_EXT_ID = "ppmbnlpbgdgnhnglbhoomjflelganhpg"; // from the fixture manifest key
+        const tabOf = (out: string) => /"targetId":"(extension:[^"]+)"/.exec(out)?.[1] ?? "";
+        const numericId = (target: string) => Number(/:(\d+)$/.exec(target)?.[1] ?? -1);
+        // One dirty-field cycle on an unsaved page: no-leave must refuse, --leave must succeed
+        // exactly when the tab is still recognised as agent-opened. Ends back on /unsaved, clean.
+        const leaveCycle = async (label: string, tab: string) => {
+          await bc(["type", "Full name", "Ada", tab]);
+          const refused = await bc(["nav", `${base}/clean`, tab]);
+          const left = await bc(["nav", `${base}/clean`, "--leave", tab]);
+          await bc(["nav", `${base}/unsaved`, tab]);
+          return { refused, left, ok: /E2E Clean/.test(left) && /UNSAVED_WORK/.test(refused) && !/did not open/.test(refused), detail: `${label} refused=${refused.replace(/\s+/g, " ").slice(0, 160)} left=${left.replace(/\s+/g, " ").slice(0, 160)}` };
+        };
+        const reloaderEval = async (expr: string): Promise<string> => {
+          // The reloader worker idle-terminates (~30 s) and leaves the target list; wake it
+          // through its own page (which messages the worker) before searching for it.
+          const { targetId: wakeTarget } = await devtools.send("Target.createTarget", { url: `chrome-extension://${RELOADER_EXT_ID}/wake.html`, background: true });
+          await sleep(800);
+          try {
+          const { targetInfos } = await devtools.send("Target.getTargets");
+          const candidates = (targetInfos as Array<{ type: string; url: string; targetId: string }>).filter(
+            (t) => t.type === "service_worker" && String(t.url).startsWith("chrome-extension://") && !String(t.url).startsWith(`chrome-extension://${BC_EXT_ID}`),
+          );
+          for (const cand of candidates) {
+            const { sessionId } = await devtools.send("Target.attachToTarget", { targetId: cand.targetId, flatten: true });
+            try {
+              const probeRes = await devtools.send("Runtime.evaluate", { expression: "chrome.runtime.getManifest().name", returnByValue: true, awaitPromise: true }, sessionId);
+              if (probeRes?.result?.value === "BC E2E Extension Reloader") {
+                const res = await devtools.send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true }, sessionId);
+                if (res?.exceptionDetails) throw new Error(JSON.stringify(res.exceptionDetails).slice(0, 300));
+                return String(res?.result?.value ?? "");
+              }
+            } finally {
+              await devtools.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+            }
+          }
+          throw new Error("reloader service worker not found");
+          } finally {
+            await devtools.send("Target.closeTarget", { targetId: wakeTarget }).catch(() => {});
+          }
+        };
+        await bc(["call", "clear_target"]);
+        const opened = await bc(["nav", `${base}/unsaved`, "--new-tab"]);
+        const agentTab = tabOf(opened);
+        record("ownership-agent-tab-opened", agentTab !== "", opened);
+        const baseline = await leaveCycle("baseline", agentTab);
+        record("ownership-baseline-leave", baseline.ok, baseline.detail);
+
+        // Daemon restart only: kill this run's daemon; the next wrapper call starts a fresh one.
+        const pg = spawn(["pgrep", "-f", daemonDir], { stdout: "pipe" });
+        const daemonPids = (await new Response(pg.stdout).text()).split(/\s+/).filter(Boolean);
+        for (const pid of daemonPids) {
+          try {
+            process.kill(Number(pid), "SIGTERM");
+          } catch {}
+        }
+        await sleep(800);
+        const afterDaemon = await leaveCycle("daemon-restart", agentTab);
+        record("ownership-daemon-restart-leave", afterDaemon.ok, afterDaemon.detail);
+
+        // A tab opened outside Browser Control (here via CDP, as the user opening one) is never owned.
+        const { targetId: userCdpTarget } = await devtools.send("Target.createTarget", { url: `${base}/unsaved` });
+        await sleep(1200);
+        const userList = JSON.parse(
+          String(
+            await onPage(devtools, `chrome-extension://${BC_EXT_ID}/background.js`, (w) =>
+              w.evaluate(`chrome.tabs.query({}).then((ts)=>JSON.stringify(ts.filter((t)=>String(t.url||"").startsWith(${JSON.stringify(`${base}/unsaved`)})).map((t)=>({id:t.id,g:t.groupId}))))`),
+            ),
+          ),
+        ) as Array<{ id: number; g: number }>;
+        const userTabObj = userList.filter((t) => t.id !== numericId(agentTab)).pop();
+        const userTab = userTabObj ? `extension:${userTabObj.id}` : "";
+        record("ownership-user-tab-found", userTab !== "", JSON.stringify(userList));
+        await bc(["type", "Full name", "Bob", userTab]);
+        const userLeave = await bc(["nav", `${base}/clean`, "--leave", userTab]);
+        record("ownership-user-tab-leave-refused", /was not opened through Browser Control/.test(userLeave), userLeave);
+        const userClose = await bc(["close", userTab]);
+        record("ownership-user-tab-close-refused", /wasn't opened by Browser Control/.test(userClose), userClose);
+
+        // Extension reload only (disable + enable in the same browser session).
+        await reloaderEval(`chrome.management.setEnabled("${BC_EXT_ID}", false).then(() => "disabled")`);
+        await sleep(1500);
+        await reloaderEval(`chrome.management.setEnabled("${BC_EXT_ID}", true).then(() => "enabled")`);
+        let reconnected = "";
+        for (let i = 0; i < 15; i++) {
+          reconnected = await bc(["tabs"], 15_000);
+          if (/extension:/.test(reconnected)) break;
+          await sleep(1000);
+        }
+        record("ownership-reloaded-reconnects", /extension:/.test(reconnected) && reconnected.includes(agentTab), reconnected);
+        const afterReload = await leaveCycle("extension-reload", agentTab);
+        record("ownership-extension-reload-leave", afterReload.ok, afterReload.detail);
+        const userLeaveAfter = await bc(["nav", `${base}/clean`, "--leave", userTab]);
+        record("ownership-user-tab-refused-after-reload", /was not opened through Browser Control/.test(userLeaveAfter), userLeaveAfter);
+
+        const closedOut = await bc(["close", agentTab]);
+        await sleep(300);
+        const tabsAfterClose = await bc(["tabs"]);
+        record("ownership-agent-tab-close-after-reload", /closed/.test(closedOut) && !tabsAfterClose.includes(agentTab), `${closedOut} :: ${tabsAfterClose.replace(/\s+/g, " ").slice(0, 200)}`);
+        await devtools.send("Target.closeTarget", { targetId: userCdpTarget }).catch(() => {});
+        await bc(["call", "clear_target"]);
       },
       "session-reuse": async () => {
         // Session reuse: one session's tab-less navs share a tab; another session or --new-tab gets its own.
@@ -790,7 +931,7 @@ async function main(): Promise<number> {
         );
         const timingOut = await bc(["timing", "--last", "5"]);
         record("timing-log", /# timing: \d+ commands?/.test(timingOut) && /typing/.test(timingOut), timingOut);
-        if (longTab) await bc(["close", longTab]);
+        if (longTab) await bc(["close", "--leave", longTab]); // 600 typed chars: cleanup discards on purpose
       },
       "payment-approval": async () => {
         // Payment fields stay empty until the user answers the card on the page or in the popup; then they fill, unread.
@@ -966,7 +1107,7 @@ async function main(): Promise<number> {
         const pendingRead = bc(["text"], 60_000);
         await sleep(1200);
         const sw = ((await devtools.send("Target.getTargets")).targetInfos as Array<{ type: string; url: string; targetId: string }>).find(
-          (x) => x.type === "service_worker" && x.url.startsWith("chrome-extension://"),
+          (x) => x.type === "service_worker" && x.url.startsWith(`chrome-extension://${BC_EXT_ID}`),
         );
         let updated = "no extension service worker";
         if (sw) {
@@ -1004,7 +1145,7 @@ async function main(): Promise<number> {
         const recipeRead = "[document.getElementById('f-name').value, document.getElementById('f-country').value, String(document.getElementById('f-terms').checked)].join('|')";
         const got = await evalJs(recipeRead);
         record("recipe-run-values", got.includes("Grace Hopper|ca|true") && !/FAILED|STOPPED/.test(ran), `${got} :: ${ran}`);
-        await bc(["nav", `${base}/form`, recipeTab]);
+        await bc(["nav", `${base}/form`, "--leave", recipeTab]); // reload discards the run's typed values on purpose
         await evalJs("document.getElementById('f-terms').parentElement.lastChild.textContent = ' Agree'; 1");
         await check("recipe-changed-not-offered", ["snap"], /^(?![\s\S]*# recipe:)/);
         await check("recipe-mismatch", ["recipe", "run", "e2e-signup", "--param", "who=Nobody"], /RECIPE_MISMATCH: .*missing: checkbox \\?"Accept terms/);
