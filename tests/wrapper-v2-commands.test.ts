@@ -329,3 +329,97 @@ describe("wrapper timing and paste flags", () => {
     expect((await bc("click", "--no-paste", "e1")).stdout).toContain("INPUT_INVALID");
   });
 });
+
+describe("wrapper swapped targetId arguments", () => {
+  // Seam: the fake daemon on the Unix socket records every request the wrapper makes.
+  // Zero recorded requests means run()/req() was never called, so the daemon was never
+  // asked to select a backend: neither the extension backend nor CDP (port 9222) was tried.
+  async function expectSwapped(...args: string[]): Promise<void> {
+    const before = seen.length;
+    const res = await bc(...args);
+    expect(res.code).toBe(1);
+    expect(res.stdout).toContain("INPUT_INVALID");
+    expect(res.stdout).toContain("[targetId] goes last");
+    expect(seen.slice(before)).toHaveLength(0);
+  }
+
+  test("click with the targetId first fails before any daemon request", async () => {
+    await expectSwapped("click", "extension:528885715", "e14");
+  });
+
+  test("hover with the targetId first fails before any daemon request", async () => {
+    await expectSwapped("hover", "extension:42", "a41");
+  });
+
+  test("type with the targetId first fails before any daemon request", async () => {
+    await expectSwapped("type", "extension:42", "e14", "hello");
+    await expectSwapped("type", "extension:42", "hello", "e14");
+  });
+
+  test("select with the targetId first fails before any daemon request", async () => {
+    await expectSwapped("select", "extension:42", "e14", "Option");
+  });
+
+  test("upload with the targetId first fails before any daemon request", async () => {
+    await expectSwapped("upload", "extension:42", "e14", "/tmp/file.pdf");
+  });
+
+  test("value with the targetId first fails before any daemon request", async () => {
+    await expectSwapped("value", "extension:42", "f2:e5");
+  });
+
+  test("drag with the targetId first fails before any daemon request", async () => {
+    await expectSwapped("drag", "extension:42", "e1", "e2");
+    await expectSwapped("drag", "e1", "extension:42", "e2");
+  });
+
+  test("fill with the targetId first fails before any daemon request", async () => {
+    await expectSwapped("fill", "extension:42", '{"e14":"hi"}');
+  });
+
+  test("do with the targetId first fails before any daemon request", async () => {
+    await expectSwapped("do", "extension:42", '[{"ref":"e14"}]');
+  });
+
+  test("other targetId-last commands fail on a swapped targetId", async () => {
+    await expectSwapped("eval", "extension:42", "1+1");
+    await expectSwapped("nav", "extension:42", "https://example.test/");
+    await expectSwapped("key", "extension:42", "Enter");
+    await expectSwapped("script", "extension:42", "return 1");
+    await expectSwapped("query", "extension:42", "#box");
+    await expectSwapped("snap", "e14");
+    await expectSwapped("click", "e14", "e15");
+    await expectSwapped("type", "--focused", "extension:42", "e14");
+    await expectSwapped("dialog", "dismiss", "e14");
+    await expectSwapped("recipe", "save", "extension:42", "name", "[]");
+  });
+
+  test("click with the targetId last is still routed as before", async () => {
+    const req = await call("click", "e14", "extension:528885715");
+    expect(req.path).toBe("/page/click");
+    expect(JSON.parse(req.body)).toEqual({ ref: "e14" });
+    expect(new URLSearchParams(req.query).get("t")).toBe("extension:528885715");
+  });
+
+  test("type and drag with the targetId last are still routed as before", async () => {
+    const typed = await call("type", "e14", "hello", "extension:42");
+    expect(typed.path).toBe("/page/type");
+    expect(JSON.parse(typed.body)).toEqual({ ref: "e14", text: "hello", fast: false, keys: false });
+    expect(new URLSearchParams(typed.query).get("t")).toBe("extension:42");
+
+    const dragged = await call("drag", "e1", "e2", "extension:42");
+    expect(dragged.path).toBe("/page/drag");
+    expect(JSON.parse(dragged.body)).toEqual({ from: "e1", to: "e2" });
+    expect(new URLSearchParams(dragged.query).get("t")).toBe("extension:42");
+  });
+
+  test("free text that looks like a targetId or a ref is not flagged", async () => {
+    const typed = await call("type", "e14", "extension:123");
+    expect(JSON.parse(typed.body)).toEqual({ ref: "e14", text: "extension:123", fast: false, keys: false });
+    expect(new URLSearchParams(typed.query).get("t")).toBeNull();
+
+    const handed = await call("handoff", "see extension:123 in e14");
+    expect(handed.path).toBe("/page/handoff");
+    expect(JSON.parse(handed.body)).toEqual({ message: "see extension:123 in e14" });
+  });
+});
