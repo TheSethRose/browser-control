@@ -2,25 +2,27 @@
  * Routes each operation to a backend. The order comes from, first match wins:
  * 1. the daemon's own one-line `backends` file in its daemon dir (written by `extension disable`,
  *    removed by `extension enable`),
- * 2. `BROWSER_CONTROL_BACKENDS`,
+ * 2. `BROWSER_CONTROL_BACKENDS` (per-request from the wrapper's `x-bc-backends` header, else the
+ *    daemon's own environment),
  * 3. the one-line file `~/.config/browser-control/backends` (for example `extension,cdp`).
  * Files are read on every call so the order can change without a restart. When none is set,
- * a paired extension defaults to `extension,cdp` and falls back to remote debugging (cdp) when the
- * extension can't do the work, with one `# used remote debugging:` line on that command's output;
- * unpaired, the default is `cdp` (v1 behavior).
+ * a paired extension defaults strictly to `extension` (no automatic fallback to remote debugging);
+ * unpaired, the default is `cdp` (v1 behavior). Opt into CDP fallback by setting `extension,cdp`
+ * in `BROWSER_CONTROL_BACKENDS` or `~/.config/browser-control/backends`.
  *
  * Rules:
- * - A target id with a backend prefix (`extension:12`) always goes to that backend.
- * - Explicit CDP requests (`connect_browser` / `start <browser>`, a DevTools targetId without a
- *   backend prefix, or `select_target` of a DevTools target) always run on `cdp`, even when the
- *   order is `extension`. After an explicit start or select, untargeted calls stay on CDP and
+ * - A target id with a backend prefix (`extension:12`) always goes to that backend. An unknown
+ *   prefix or a non-DevTools unprefixed target id fails fast with `INPUT_INVALID` instead of
+ *   triggering CDP.
+ * - Explicit CDP requests (`connect_browser` / `start <browser>`, a 32-hex/UUID DevTools targetId,
+ *   or `select_target` of a DevTools target) always run on `cdp`, even when the order is
+ *   `extension`. After an explicit start or select, untargeted calls stay on CDP and
  *   `list_targets` includes CDP targets until `clear_target` or `nav --browser <slug>`.
- * - Otherwise backends are tried in order. Fallback to `cdp` happens when the effective order
+ * - Otherwise backends are tried in order. Fallback to `cdp` happens only when the effective order
  *   lists `cdp`. Every such fallback is reported once per command as
  *   `# used remote debugging: <cause> (Chrome may ask you to Allow)`; it is never silent.
- * - An explicit order is honored exactly. With `extension` alone (env, daemon file or global
- *   file), failures (`RESTRICTED_PAGE`, `BackendUnavailable`), unhandled ops, and browser-level
- *   ops refuse with `EXTENSION_ONLY` and never touch CDP.
+ * - An explicit or default `extension`-only order refuses (`RESTRICTED_PAGE`, `BackendUnavailable`,
+ *   unhandled ops, and browser-level ops) with `EXTENSION_ONLY` and never touches CDP.
  * - Retired backend names (`browse`) are dropped quietly; an order left empty uses the default.
  * - While a backend tab is selected, tab operations that backend can't run fail with a clear
  *   message instead of silently acting on a different (CDP) tab.
@@ -37,11 +39,17 @@ import { BackendUnavailable, prefixOf, type Backend, type OpInput } from "./type
 export const CDP = "cdp";
 const EXTENSION = "extension";
 const HEX_64_RE = /^[0-9a-f]{64}$/i;
+const DEVTOOLS_TARGET_ID_RE = /^(?:[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 /** Backends that no longer exist. Old backends files may still name them. */
 const RETIRED_BACKENDS = new Set(["browse"]);
 
+/** True when `value` has the shape of a Chromium DevTools targetId (32-hex GUID or UUID). */
+export function isDevToolsTargetId(value: unknown): value is string {
+  return typeof value === "string" && DEVTOOLS_TARGET_ID_RE.test(value.trim());
+}
+
 export const EXTENSION_ONLY_HINT =
-  "The default order already falls back to remote debugging (cdp). This strict mode comes from an explicit backend order (BROWSER_CONTROL_BACKENDS or the backends file); set extension,cdp there, or run `start <browser>` / pass a DevTools targetId, to allow CDP.";
+  "Extension-only is the default when paired so Chrome does not ask to Allow remote debugging. Opt into remote debugging (cdp) with BROWSER_CONTROL_BACKENDS=extension,cdp, ~/.config/browser-control/backends, `extension disable`, or `start <browser>`.";
 
 /** The one line a command prints when the extension couldn't do the work and cdp did. */
 export function fallbackNoticeLine(cause: string): string {
@@ -63,6 +71,7 @@ const TAB_OPS = new Set([
 // The bundled daemon and the capability it loads each hold a copy of this module, so shared
 // process-wide handles live on global symbols that both copies read.
 const DAEMON_BACKENDS_FILE = Symbol.for("browser-control.daemonBackendsFile");
+const REQUEST_BACKENDS = Symbol.for("browser-control.requestBackends");
 const AUTO_CONNECT = Symbol.for("browser-control.autoConnect");
 const FALLBACK_NOTICE = Symbol.for("browser-control.fallbackNotice");
 const shared = globalThis as unknown as Record<symbol, unknown>;
@@ -70,6 +79,18 @@ const shared = globalThis as unknown as Record<symbol, unknown>;
 /** The daemon calls this once at startup with `<daemonDir>/backends`. */
 export function setDaemonBackendsFile(file: string | undefined): void {
   shared[DAEMON_BACKENDS_FILE] = file;
+}
+
+function requestBackendsStorage(): AsyncLocalStorage<string | undefined> {
+  return (shared[REQUEST_BACKENDS] ??= new AsyncLocalStorage<string | undefined>()) as AsyncLocalStorage<
+    string | undefined
+  >;
+}
+
+/** Scope one daemon request to the caller's `BROWSER_CONTROL_BACKENDS` value (from `x-bc-backends`). */
+export function withRequestBackends<T>(raw: string | undefined, fn: () => T): T {
+  const trimmed = raw?.trim();
+  return trimmed ? requestBackendsStorage().run(trimmed, fn) : fn();
 }
 
 type AutoConnect = { explicitTarget: boolean };
@@ -178,6 +199,8 @@ export function backendOrderSource(): { source: BackendOrderSource; value: strin
   const daemonBackendsFile = shared[DAEMON_BACKENDS_FILE] as string | undefined;
   const daemonRaw = daemonBackendsFile ? readOneLine(daemonBackendsFile) : "";
   if (daemonRaw) return { source: "daemon file", value: daemonRaw };
+  const reqEnvRaw = requestBackendsStorage().getStore()?.trim() ?? "";
+  if (reqEnvRaw) return { source: "env", value: reqEnvRaw };
   const envRaw = process.env["BROWSER_CONTROL_BACKENDS"]?.trim() ?? "";
   if (envRaw) return { source: "env", value: envRaw };
   const globalRaw = readOneLine(configFilePath("backends"));
@@ -196,8 +219,8 @@ function parseOrder(raw: string): string[] {
 export function backendOrder(source: { value: string } = backendOrderSource()): string[] {
   const names = parseOrder(source.value);
   if (names.length > 0) return names;
-  // The default falls back: a paired extension first, then remote debugging when it can't help.
-  return parseOrder("token" in readPrivateTokenSync() ? `${EXTENSION},${CDP}` : CDP);
+  // When paired, default strictly to the extension so Chrome never prompts for remote debugging.
+  return parseOrder("token" in readPrivateTokenSync() ? EXTENSION : CDP);
 }
 
 /** True when `error` is a `BackendUnavailable` (even across bundled module instances). */
@@ -287,11 +310,25 @@ export function route(
 
     // Explicit CDP by name works even when the effective order is `extension` alone:
     // - `connect_browser` (`start [browser|port]`),
-    // - a DevTools targetId without a backend prefix (`select_target` or any targeted op),
+    // - a 32-hex/UUID DevTools targetId (`select_target` or any targeted op),
     // - untargeted calls while an explicit CDP route is active (`active === CDP`).
+    // Any non-DevTools string in `targetId` (e.g. a swapped ref `e14`, bare tab number, browser
+    // slug, or unknown prefix like `f2:e5`) fails fast with INPUT_INVALID instead of waking CDP.
     const rawTargetId =
-      typeof input["targetId"] === "string" && input["targetId"].trim() !== "" ? input["targetId"] : undefined;
-    const explicitCdpTarget = rawTargetId !== undefined && prefix === undefined;
+      typeof input["targetId"] === "string" && input["targetId"].trim() !== "" ? input["targetId"].trim() : undefined;
+    const extensionEnabled = orderNow.includes(EXTENSION);
+    if (rawTargetId !== undefined && prefix !== undefined) {
+      throw new Error(
+        `INPUT_INVALID: "${rawTargetId}" is not a valid targetId (unknown prefix "${prefix}:"; expected extension:<tabId> or a 32-hex DevTools targetId)`,
+      );
+    }
+    if (rawTargetId !== undefined && prefix === undefined && extensionEnabled && !isDevToolsTargetId(rawTargetId)) {
+      throw new Error(
+        `INPUT_INVALID: "${rawTargetId}" is not a valid targetId (expected extension:<tabId> or a 32-hex DevTools targetId; pass [targetId] last or use --match <text> / --browser <slug>)`,
+      );
+    }
+    const explicitCdpTarget =
+      rawTargetId !== undefined && prefix === undefined && (!extensionEnabled || isDevToolsTargetId(rawTargetId));
     const explicitCdp =
       op === "connect_browser" ||
       explicitCdpTarget ||

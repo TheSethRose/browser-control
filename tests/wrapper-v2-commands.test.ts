@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 
 const WRAPPER = resolve(import.meta.dir, "../.agents/skills/browser-control/scripts/browser-control-daemon");
 
-type Recorded = { method: string; path: string; query: string; body: string };
+type Recorded = { method: string; path: string; query: string; body: string; backends: string | null };
 const seen: Recorded[] = [];
 let dir = "";
 let server: ReturnType<typeof Bun.serve>;
@@ -24,7 +24,13 @@ beforeAll(async () => {
       const url = new URL(req.url);
       return (async () => {
         const body = req.method === "GET" ? "" : await req.text();
-        seen.push({ method: req.method, path: url.pathname, query: url.search, body });
+        seen.push({
+          method: req.method,
+          path: url.pathname,
+          query: url.search,
+          body,
+          backends: req.headers.get("x-bc-backends"),
+        });
         return Response.json({ ok: true, data: { value: "ok" } });
       })();
     },
@@ -36,15 +42,25 @@ afterAll(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-async function bc(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+async function bcEnv(envExtra: Record<string, string | undefined>, ...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  const env: Record<string, string> = { ...(process.env as Record<string, string>), BROWSER_CONTROL_DAEMON_DIR: dir };
+  delete env["BROWSER_CONTROL_BACKENDS"];
+  for (const [k, v] of Object.entries(envExtra)) {
+    if (v === undefined) delete env[k];
+    else env[k] = v;
+  }
   const proc = Bun.spawn(["bash", WRAPPER, ...args], {
-    env: { ...process.env, BROWSER_CONTROL_DAEMON_DIR: dir },
+    env,
     stdout: "pipe",
     stderr: "pipe",
   });
   const stdout = await new Response(proc.stdout).text();
   const stderr = await new Response(proc.stderr).text();
   return { code: await proc.exited, stdout, stderr };
+}
+
+async function bc(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  return bcEnv({}, ...args);
 }
 
 /** Run a command and return only the page request it produced (status probes excluded). */
@@ -421,5 +437,17 @@ describe("wrapper swapped targetId arguments", () => {
     const handed = await call("handoff", "see extension:123 in e14");
     expect(handed.path).toBe("/page/handoff");
     expect(JSON.parse(handed.body)).toEqual({ message: "see extension:123 in e14" });
+  });
+
+  test("forwards BROWSER_CONTROL_BACKENDS as x-bc-backends when set and omits it when unset", async () => {
+    const before1 = seen.length;
+    await bcEnv({}, "tabs");
+    const unsetReq = seen.slice(before1).find((r) => r.path === "/tabs");
+    expect(unsetReq?.backends).toBeNull();
+
+    const before2 = seen.length;
+    await bcEnv({ BROWSER_CONTROL_BACKENDS: "extension" }, "tabs");
+    const setReq = seen.slice(before2).find((r) => r.path === "/tabs");
+    expect(setReq?.backends).toBe("extension");
   });
 });

@@ -197,8 +197,17 @@ describe("wrapper start", () => {
     expect(connectBrowser(r)).toHaveLength(0);
   });
 
-  test("with no explicit order, a connected extension is used and connect_browser is never posted", async () => {
-    const r = await rig({ browsers: 1 });
+  test("with extension-only order, a missing extension stays off cdp and never posts connect_browser", async () => {
+    const r = await rig({ order: "extension", browsers: 0 });
+    const res = await r.bc("start");
+    expect(res.code).toBe(0);
+    expect(res.stdout).toContain('"backends":"extension"');
+    expect(connectBrowser(r)).toHaveLength(0);
+    expect(r.requests().some((line) => line.includes("/extension/status?wait=60000"))).toBe(true);
+  });
+
+  test("with extension,cdp order, a connected extension is used and connect_browser is never posted", async () => {
+    const r = await rig({ order: "extension,cdp", browsers: 1 });
     const res = await r.bc("start");
     expect(res.code).toBe(0);
     expect(res.stdout).toContain('"browsers":1');
@@ -206,8 +215,8 @@ describe("wrapper start", () => {
     expect(r.requests().some((line) => line.includes("/extension/status?wait=10000"))).toBe(true);
   });
 
-  test("with no explicit order, a missing extension falls back to cdp with one notice line", async () => {
-    const r = await rig({ browsers: 0 });
+  test("with extension,cdp order, a missing extension falls back to cdp with one notice line", async () => {
+    const r = await rig({ order: "extension,cdp", browsers: 0 });
     const res = await r.bc("start");
     expect(res.code).toBe(0);
     expect(connectBrowser(r)).toHaveLength(1);

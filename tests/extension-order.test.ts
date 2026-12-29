@@ -83,8 +83,8 @@ describe("extension setup and the global order file", () => {
     const res = await setup(ext, daemonDir);
     expect(res.code).toBe(0);
     const backup = `${globalFile}.bak-${today()}`;
-    expect(res.data["globalOrder"]).toEqual({ was: "browse,cdp", now: "extension,cdp", backup });
-    expect((await readFile(globalFile, "utf8")).trim()).toBe("extension,cdp");
+    expect(res.data["globalOrder"]).toEqual({ was: "browse,cdp", now: "extension", backup });
+    expect((await readFile(globalFile, "utf8")).trim()).toBe("extension");
     expect((await readFile(backup, "utf8")).trim()).toBe("browse,cdp");
     expect(res.data["overriddenBy"]).toBeUndefined();
     expect(res.stdout).not.toContain("token");
@@ -110,7 +110,7 @@ describe("extension setup and the global order file", () => {
     await writeFile(globalFile, "\ncdp\n");
     const res = await setup(ext, daemonDir);
     expect((res.data["globalOrder"] as Record<string, unknown>)["was"]).toBe("cdp");
-    expect((await readFile(globalFile, "utf8")).trim()).toBe("extension,cdp");
+    expect((await readFile(globalFile, "utf8")).trim()).toBe("extension");
     // cdp then extension on the next line already includes the extension: untouched.
     const second = await isolate("setup-multiline-keep");
     const ext2 = await extFolder(second.root);

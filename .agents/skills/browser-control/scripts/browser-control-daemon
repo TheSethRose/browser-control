@@ -17,9 +17,10 @@
 #   call <op> ['<json>']              any operation, JSON in and out
 #   start [browser]                   switch browser by name (chrome, beta, brave); opens it
 #                                     if needed. With no name it waits for the extension and prints
-#                                     its status; with BROWSER_CONTROL_BACKENDS=extension it never
-#                                     touches cdp, and the default falls back to cdp with a note.
-#                                     Never pass a port.
+#                                     its status; with the default paired extension-only order (or
+#                                     BROWSER_CONTROL_BACKENDS=extension) it never touches cdp.
+#                                     When cdp fallback is configured (extension,cdp), it falls back
+#                                     to cdp after ~10 s with a note. Never pass a port.
 #   default [browser]                 show or set the default browser
 #   natural [on|off|status]           show or set global natural browsing (default on; --fast opts out per call).
 #                                     Each call resolves it here (env, then file) and sends on/off, so status
@@ -329,12 +330,14 @@ session_key() {
 }
 
 req() {
-  local rc=0 mt=""
+  local rc=0 mt="" bk=""
   # A long-running call (handoff) sets max_time so curl gives up just after the server would.
   [[ -z "${max_time:-}" ]] || mt="--max-time $max_time"
   resolve_natural
   [[ -n "${sess_key+x}" ]] || sess_key="$(session_key)"
-  printf '%s' "${3:-}" | curl -sS --fail-with-body ${mt} -H "x-bc-natural: $nat_val" -H "x-bc-session: $sess_key" --unix-socket "$sock" -X "$1" \
+  bk="${BROWSER_CONTROL_BACKENDS:-}"
+  bk="${bk//$'\r'/}"; bk="${bk//$'\n'/}"
+  printf '%s' "${3:-}" | curl -sS --fail-with-body ${mt} -H "x-bc-natural: $nat_val" -H "x-bc-session: $sess_key" -H "x-bc-backends: $bk" --unix-socket "$sock" -X "$1" \
     --data-binary @- "http://daemon/$2" 2>/dev/null || rc=$?
   case $rc in 0) ;; 22) return 1 ;; 7) return 7 ;; *) return 9 ;; esac
 }
@@ -395,16 +398,17 @@ usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' 
 
 # `start` with no browser means "get a browser ready". Returns 0 after printing a status, or 1 so
 # `start` falls back to its old connect_browser path.
-# - BROWSER_CONTROL_BACKENDS=extension (exactly): the caller asked for the extension alone. Start the
-#   daemon, wait for the extension (to start's timeout), print its status, and never use remote
-#   debugging, which would make Chrome ask the user to Allow.
-# - No explicit order: wait about 10 s for the extension (the default backend), print its status when
-#   it connects, and otherwise leave a note and fall back to remote debugging.
+# - When the effective backend order is extension-only (the paired default, BROWSER_CONTROL_BACKENDS=extension,
+#   or a backends file without cdp): start the daemon, wait for the extension, print its status, and never use
+#   remote debugging, which would make Chrome ask the user to Allow.
+# - When cdp is listed alongside extension (e.g. extension,cdp): wait about 10 s for the extension, print its
+#   status when it connects, and otherwise leave a note and fall back to remote debugging.
 start_extension_only() {
-  local env_order="${BROWSER_CONTROL_BACKENDS:-}" st enabled browsers
+  local env_order="${BROWSER_CONTROL_BACKENDS:-}" st enabled browsers backends_val
   ensure
   st="$(req GET "extension/status?wait=0")" || return 1
   enabled="$(json_bool_field enabled <<<"$st")"
+  backends_val="$(json_str_field backends <<<"$st")"
   if [[ -n "$env_order" ]]; then
     order_has "$env_order" extension && ! order_has "$env_order" cdp || return 1
     if [[ "$enabled" != true ]]; then printf '%s\n' "$st"; return 0; fi
@@ -413,6 +417,11 @@ start_extension_only() {
     return 0
   fi
   [[ "$enabled" == true ]] || return 1
+  if [[ -n "$backends_val" ]] && ! order_has "$backends_val" cdp; then
+    st="$(req GET "extension/status?wait=60000")" || return 1
+    printf '%s\n' "$st"
+    return 0
+  fi
   st="$(req GET "extension/status?wait=10000")" || return 1
   browsers="$(json_num_field browsers <<<"$st")"
   [[ "${browsers:-0}" -gt 0 ]] || { start_note="browser-control-daemon: the extension is not connected, so this uses remote debugging (Chrome may ask you to Allow)."; return 1; }
@@ -952,7 +961,7 @@ case "$cmd" in
         bun "$here/../runtime/cli.js" extension-setup "$ext_dir" >/dev/null || fail EXECUTION_FAILED "pairing setup failed; see the error above"
         rm -f "$dir/backends" 2>/dev/null || fail EXECUTION_FAILED "could not remove $dir/backends"
         # A leftover global order file (~/.config/browser-control/backends) outranks the paired
-        # default; if it leaves the extension out, back it up and rewrite it to the default order (extension,cdp).
+        # default; if it leaves the extension out, back it up and rewrite it to the default order (extension).
         extra=""
         gpath="${XDG_CONFIG_HOME:-$HOME/.config}/browser-control/backends"
         if [[ -f "$gpath" ]]; then
@@ -976,11 +985,11 @@ case "$cmd" in
             gmode="$(stat -c %a "$gpath" 2>/dev/null || true)"
             [[ "$gmode" =~ ^[0-7]{3,4}$ ]] || gmode="$(stat -f %Lp "$gpath" 2>/dev/null || true)"
             [[ "$gmode" =~ ^[0-7]{3,4}$ ]] || gmode=600
-            if ! { cp -p "$gpath" "$gtmp" && chmod "$gmode" "$gbackup" && printf 'extension,cdp\n' >"$gtmp" && mv -f "$gtmp" "$gpath"; }; then
+            if ! { cp -p "$gpath" "$gtmp" && chmod "$gmode" "$gbackup" && printf 'extension\n' >"$gtmp" && mv -f "$gtmp" "$gpath"; }; then
               rm -f "$gtmp" 2>/dev/null || true
               fail EXECUTION_FAILED "could not write $gpath"
             fi
-            extra=',"globalOrder":{"was":'"$(json_str "$gorder")"',"now":"extension,cdp","backup":'"$(json_str "$gbackup")"'}'
+            extra=',"globalOrder":{"was":'"$(json_str "$gorder")"',"now":"extension","backup":'"$(json_str "$gbackup")"'}'
           fi
         fi
         if [[ -n "${BROWSER_CONTROL_BACKENDS:-}" ]] && ! order_has "$BROWSER_CONTROL_BACKENDS" extension; then

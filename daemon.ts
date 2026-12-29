@@ -32,8 +32,15 @@ import {
   getRegisteredExtensionBackend,
   sessionKeyOf,
 } from "./src/backends/extension";
-import { backendOrder, backendOrderSource, runWithFallbackNotice, setDaemonBackendsFile, withAutoConnect } from "./src/backends/router";
-import { prefixOf } from "./src/backends/types";
+import {
+  backendOrder,
+  backendOrderSource,
+  isDevToolsTargetId,
+  runWithFallbackNotice,
+  setDaemonBackendsFile,
+  withAutoConnect,
+  withRequestBackends,
+} from "./src/backends/router";
 import { disposeOcr } from "./src/ocr";
 import { createPageHelperHandler, formatAxTree, matchTab } from "./src/page-runner";
 import { pacingFilePath } from "./src/pacing";
@@ -122,6 +129,62 @@ export function applyNavBrowserScope(
   };
 }
 
+export const AUTO_CONNECT_COOLDOWN_MS = 60_000;
+
+/**
+ * Guard automatic CDP reconnects so one command never pops Chrome's "Allow remote debugging?"
+ * prompt twice and a failed or cancelled prompt is not hammered in a retry loop.
+ * Explicit `connect_browser` (`start <browser>`) clears the cooldown immediately.
+ */
+export function createAutoConnectGuard(options: { cooldownMs?: number; now?: () => number } = {}) {
+  const cooldownMs = options.cooldownMs ?? AUTO_CONNECT_COOLDOWN_MS;
+  const now = options.now ?? (() => Date.now());
+  const requestScope = new AsyncLocalStorage<{ failed?: string }>();
+  const inFlight = new Map<boolean, Promise<InvokeResult>>();
+  let lastFailure: { at: number; message: string } | undefined;
+
+  return {
+    runRequest<T>(fn: () => T): T {
+      return requestScope.run({}, fn);
+    },
+    clearFailure(): void {
+      lastFailure = undefined;
+    },
+    async connect(explicitTarget: boolean, attempt: () => Promise<InvokeResult>): Promise<InvokeResult> {
+      const reqState = requestScope.getStore();
+      if (reqState?.failed !== undefined) {
+        return failure("EXECUTION_FAILED", reqState.failed);
+      }
+      if (lastFailure !== undefined && now() - lastFailure.at < cooldownMs) {
+        const agoSec = Math.max(1, Math.round((now() - lastFailure.at) / 1000));
+        const msg =
+          `NOT_CONNECTED: remote debugging connection failed ${agoSec}s ago; not retrying automatically so Chrome does not keep asking to Allow. ` +
+          `Use the extension, or run \`start <browser>\` to retry remote debugging explicitly. (Last error: ${lastFailure.message})`;
+        if (reqState) reqState.failed = msg;
+        return failure("EXECUTION_FAILED", msg);
+      }
+      let pending = inFlight.get(explicitTarget);
+      if (!pending) {
+        pending = attempt().finally(() => {
+          if (inFlight.get(explicitTarget) === pending) inFlight.delete(explicitTarget);
+        });
+        inFlight.set(explicitTarget, pending);
+      }
+      const res = await pending;
+      if (res.ok) {
+        lastFailure = undefined;
+        return res;
+      }
+      const msg = res.error.message;
+      if (!msg.startsWith("EXTENSION_ONLY:")) {
+        lastFailure = { at: now(), message: msg };
+      }
+      if (reqState) reqState.failed = msg;
+      return res;
+    },
+  };
+}
+
 export async function serveDaemon(capabilityDir: string, socketPath: string): Promise<void> {
   // `extension enable|disable` writes this file; it must be set before the runtime starts backends.
   setDaemonBackendsFile(join(dirname(socketPath), "backends"));
@@ -149,6 +212,7 @@ export async function serveDaemon(capabilityDir: string, socketPath: string): Pr
 
   let reconnectInput: Json = { timeoutMs: 60_000 };
   const requestBrowser = new AsyncLocalStorage<NavBrowserScope | undefined>();
+  const autoConnect = createAutoConnectGuard();
 
   /** Invoke; if there is no browser connection (never made, or dropped), connect once and retry. */
   const invoke = async (operation: string, input: Json = {}): Promise<InvokeResult> => {
@@ -159,8 +223,9 @@ export async function serveDaemon(capabilityDir: string, socketPath: string): Pr
       );
     }
     const effectiveInput = applyNavBrowserScope(operation, input, requestBrowser.getStore());
-    const result = await invokeOnce(operation, effectiveInput);
     if (operation === "connect_browser") {
+      autoConnect.clearFailure();
+      const result = await invokeOnce(operation, effectiveInput);
       if (result.ok) {
         const { port: _port, wsUrl: _wsUrl, ...rest } = effectiveInput;
         const name = ((result.data as Json)["via"] as Json | undefined)?.["name"];
@@ -168,10 +233,12 @@ export async function serveDaemon(capabilityDir: string, socketPath: string): Pr
       }
       return result;
     }
+    const result = await invokeOnce(operation, effectiveInput);
     if (result.ok || !result.error.message.startsWith("NOT_CONNECTED")) return result;
-    const target = effectiveInput["targetId"];
-    const explicitTarget = typeof target === "string" && target.trim() !== "" && prefixOf(target) === undefined;
-    const reconnected = await withAutoConnect(() => invokeOnce("connect_browser", reconnectInput), explicitTarget);
+    const explicitTarget = isDevToolsTargetId(effectiveInput["targetId"]);
+    const reconnected = await autoConnect.connect(explicitTarget, () =>
+      withAutoConnect(() => invokeOnce("connect_browser", reconnectInput), explicitTarget),
+    );
     return reconnected.ok ? invokeOnce(operation, effectiveInput) : reconnected;
   };
 
@@ -221,7 +288,10 @@ export async function serveDaemon(capabilityDir: string, socketPath: string): Pr
       const [route, operation] = url.pathname.slice(1).split("/");
       const started = performance.now();
       const acc = newTimingAcc();
-      const reply = await runTimed(acc, () => respond(request, url, route ?? "", operation ?? ""));
+      const reqBackends = request.headers.get("x-bc-backends")?.trim() || undefined;
+      const reply = await withRequestBackends(reqBackends, () =>
+        autoConnect.runRequest(() => runTimed(acc, () => respond(request, url, route ?? "", operation ?? ""))),
+      );
       const totalMs = performance.now() - started;
       if (route !== "status") {
         console.log(`${new Date().toISOString()} ${Math.round(totalMs)}ms ${reply.status} /${route}${operation ? `/${operation}` : ""}`);

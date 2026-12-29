@@ -3,9 +3,22 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OperationHandler } from "@agent-software/core";
-import { backendOrder, route, runWithFallbackNotice, setDaemonBackendsFile, withAutoConnect } from "../src/backends/router";
+import {
+  backendOrder,
+  backendOrderSource,
+  isDevToolsTargetId,
+  route,
+  runWithFallbackNotice,
+  setDaemonBackendsFile,
+  withAutoConnect,
+  withRequestBackends,
+} from "../src/backends/router";
+import { createAutoConnectGuard } from "../daemon";
 import { BackendUnavailable, type Backend } from "../src/backends/types";
 import { createPageHelperHandler } from "../src/page-runner";
+
+const CDP_ID = "A".repeat(32);
+const CDP_ID_2 = "12345678-1234-1234-1234-123456789abc";
 
 /** Fake CDP operations that report which ran. */
 function fakeCdp(log: string[]): Record<string, OperationHandler> {
@@ -25,7 +38,7 @@ function fakeCdp(log: string[]): Record<string, OperationHandler> {
     select_target: op("select_target"),
     clear_target: op("clear_target"),
     close_target: op("close_target"),
-    list_targets: op("list_targets", { targets: [{ targetId: "ABC", type: "page", title: "t", url: "u" }] }),
+    list_targets: op("list_targets", { targets: [{ targetId: CDP_ID, type: "page", title: "t", url: "u" }] }),
     get_browser_status: op("get_browser_status", { connected: true }),
   };
 }
@@ -57,10 +70,10 @@ describe("router with extension first", () => {
       status: () => ({}),
     };
     const ops = route(fakeCdp(log), [ext as never], () => ["extension", "cdp"]);
-    await ops["select_target"]!({ targetId: "ABC" });
+    await ops["select_target"]!({ targetId: CDP_ID });
     await ops["navigate"]!({ url: "https://x", browser: "chrome-abc123" });
     expect(extCalls).toEqual(["navigate:chrome-abc123"]);
-    expect(log).toEqual(["select_target:ABC"]);
+    expect(log).toEqual([`select_target:${CDP_ID}`]);
   });
 
   test("a browser-named navigate goes to the extension even with cdp first", async () => {
@@ -172,7 +185,7 @@ describe("router with extension only (no implicit cdp fallback)", () => {
     const ops = route(fakeCdp(log), [ext], () => ["extension"]);
     await ops["select_target"]!({ targetId: "extension:5" });
     await expect(ops["evaluate"]!({ expression: "document.title" })).rejects.toThrow(
-      /^EXTENSION_ONLY: RESTRICTED_PAGE:.*chrome:\/\/.*This strict mode comes from an explicit backend order/,
+      /^EXTENSION_ONLY: RESTRICTED_PAGE:.*chrome:\/\/.*Extension-only is the default when paired/,
     );
     await expect(ops["evaluate"]!({ expression: "document.title", targetId: "extension:5" })).rejects.toThrow(
       /^EXTENSION_ONLY: RESTRICTED_PAGE:.*chrome:\/\//,
@@ -192,7 +205,7 @@ describe("router with extension only (no implicit cdp fallback)", () => {
     });
     const opsDisconnected = route(fakeCdp(log), [disconnected], () => ["extension"]);
     await expect(opsDisconnected["navigate"]!({ url: "https://example.com" })).rejects.toThrow(
-      /^EXTENSION_ONLY: extension is not connected\..*This strict mode comes from an explicit backend order/,
+      /^EXTENSION_ONLY: extension is not connected\..*Extension-only is the default when paired/,
     );
     await expect(opsDisconnected["list_targets"]!({})).rejects.toThrow(
       /^EXTENSION_ONLY: extension is not connected\./,
@@ -205,7 +218,7 @@ describe("router with extension only (no implicit cdp fallback)", () => {
     });
     const opsNotShared = route(fakeCdp(log), [notShared], () => ["extension"]);
     await expect(opsNotShared["navigate"]!({ url: "https://example.com" })).rejects.toThrow(
-      /^EXTENSION_ONLY: tab 5 isn't shared with Browser Control\..*This strict mode comes from an explicit backend order/,
+      /^EXTENSION_ONLY: tab 5 isn't shared with Browser Control\..*Extension-only is the default when paired/,
     );
     expect(log).toEqual([]);
   });
@@ -217,7 +230,7 @@ describe("router with extension only (no implicit cdp fallback)", () => {
     await ops["select_target"]!({ targetId: "extension:5" });
 
     await expect(ops["capture_pdf"]!({})).rejects.toThrow(
-      /^EXTENSION_ONLY: capture_pdf isn't handled by the extension\..*This strict mode comes from an explicit backend order/,
+      /^EXTENSION_ONLY: capture_pdf isn't handled by the extension\..*Extension-only is the default when paired/,
     );
     await expect(ops["list_browsers"]!({})).rejects.toThrow(
       /^EXTENSION_ONLY: list_browsers isn't handled by the extension\./,
@@ -267,7 +280,7 @@ describe("router with extension only (no implicit cdp fallback)", () => {
     await ops["connect_browser"]!({ browser: "chrome" });
     await ops["evaluate"]!({ expression: "1" });
     const withCdp = (await ops["list_targets"]!({})) as { targets: Array<{ targetId: string }> };
-    expect(withCdp.targets.map((t) => t.targetId)).toEqual(["extension:5", "ABC"]);
+    expect(withCdp.targets.map((t) => t.targetId)).toEqual(["extension:5", CDP_ID]);
     expect(log).toEqual(["connect_browser:", "evaluate:", "list_targets:"]);
 
     // clear_target returns untargeted calls and list_targets to the extension.
@@ -302,17 +315,21 @@ describe("router with extension only (no implicit cdp fallback)", () => {
     const ops = route(fakeCdp(log), [ext], () => ["extension"]);
 
     // One-shot DevTools targetId runs on CDP without changing untargeted routing.
-    await ops["evaluate"]!({ expression: "1", targetId: "ABC" });
+    await ops["evaluate"]!({ expression: "1", targetId: CDP_ID });
     await ops["navigate"]!({ url: "https://ext.test/" });
-    expect(log).toEqual(["evaluate:ABC"]);
+    expect(log).toEqual([`evaluate:${CDP_ID}`]);
     expect(extCalls).toEqual(["navigate"]);
 
+    // UUID-shaped DevTools targetId also runs on CDP.
+    await ops["evaluate"]!({ expression: "2", targetId: CDP_ID_2 });
+    expect(log).toEqual([`evaluate:${CDP_ID}`, `evaluate:${CDP_ID_2}`]);
+
     // select_target of a DevTools target switches untargeted calls and tabs to include CDP.
-    await ops["select_target"]!({ targetId: "ABC" });
+    await ops["select_target"]!({ targetId: CDP_ID });
     await ops["navigate"]!({ url: "https://cdp.test/" });
     const listed = (await ops["list_targets"]!({})) as { targets: Array<{ targetId: string }> };
-    expect(listed.targets.map((t) => t.targetId)).toEqual(["extension:5", "ABC"]);
-    expect(log).toEqual(["evaluate:ABC", "select_target:ABC", "navigate:", "list_targets:"]);
+    expect(listed.targets.map((t) => t.targetId)).toEqual(["extension:5", CDP_ID]);
+    expect(log).toEqual([`evaluate:${CDP_ID}`, `evaluate:${CDP_ID_2}`, `select_target:${CDP_ID}`, "navigate:", "list_targets:"]);
   });
 
   test("page-runner nav and snap surface EXTENSION_ONLY on RESTRICTED_PAGE in extension-only mode without touching CDP", async () => {
@@ -398,7 +415,7 @@ describe("router with extension only (no implicit cdp fallback)", () => {
       ...fakeCdp(log),
       get_browser_status: async () => {
         log.push("get_browser_status:");
-        return { connected: true, activeTargetId: "CDP-1" };
+        return { connected: true, activeTargetId: CDP_ID };
       },
     };
     const ext = fakeExtension({
@@ -423,14 +440,14 @@ describe("router with extension only (no implicit cdp fallback)", () => {
     const handlePage = createPageHelperHandler(invoke);
 
     // Park a CDP target, then switch the active route to extension via nav --browser.
-    await ops["select_target"]!({ targetId: "CDP-1" });
+    await ops["select_target"]!({ targetId: CDP_ID });
     await ops["navigate"]!({ url: "https://ext.test/", browser: "chrome-abc123" });
     connected = false;
     log.length = 0;
 
     const res = await handlePage("emulate", { colorScheme: "dark" });
     expect(res.ok).toBe(false);
-    if (!res.ok) expect(res.error.message).toMatch(/^EXTENSION_ONLY:.*This strict mode comes from an explicit backend order/);
+    if (!res.ok) expect(res.error.message).toMatch(/^EXTENSION_ONLY:.*Extension-only is the default when paired/);
     expect(log.filter((entry) => entry.startsWith("execute_cdp:"))).toEqual([]);
   });
 
@@ -516,14 +533,14 @@ describe("router with extension only (no implicit cdp fallback)", () => {
     const noTab = await handlePage("handoff", { message: "Sign in" });
     expect(noTab.ok).toBe(false);
     if (!noTab.ok) {
-      expect(noTab.error.message).toMatch(/^EXTENSION_ONLY: no extension tab is selected\..*This strict mode comes from an explicit backend order/);
+      expect(noTab.error.message).toMatch(/^EXTENSION_ONLY: no extension tab is selected\..*Extension-only is the default when paired/);
     }
 
     available = false;
     const disconnected = await handlePage("handoff", { message: "Sign in" });
     expect(disconnected.ok).toBe(false);
     if (!disconnected.ok) {
-      expect(disconnected.error.message).toMatch(/^EXTENSION_ONLY: extension is not connected\..*This strict mode comes from an explicit backend order/);
+      expect(disconnected.error.message).toMatch(/^EXTENSION_ONLY: extension is not connected\..*Extension-only is the default when paired/);
     }
 
     // Explicit CDP targetId still rejects with INPUT_INVALID.
@@ -544,7 +561,7 @@ describe("router with extension only (no implicit cdp fallback)", () => {
   });
 });
 
-describe("default order: extension first, then cdp with one notice", () => {
+describe("default order: strict extension when paired, opt-in cdp fallback with one notice", () => {
   const saved = process.env["BROWSER_CONTROL_BACKENDS"];
   const savedXdg = process.env["XDG_CONFIG_HOME"];
   const TOKEN = "ef".repeat(32);
@@ -571,7 +588,7 @@ describe("default order: extension first, then cdp with one notice", () => {
     return xdg;
   }
 
-  test("a paired default is extension,cdp; unpaired stays cdp", async () => {
+  test("a paired default is extension only; unpaired stays cdp", async () => {
     const unpaired = await isolatePaired(false);
     try {
       expect(backendOrder()).toEqual(["cdp"]);
@@ -580,7 +597,7 @@ describe("default order: extension first, then cdp with one notice", () => {
     }
     const paired = await isolatePaired(true);
     try {
-      expect(backendOrder()).toEqual(["extension", "cdp"]);
+      expect(backendOrder()).toEqual(["extension"]);
     } finally {
       await rm(paired, { recursive: true, force: true });
     }
@@ -592,7 +609,7 @@ describe("default order: extension first, then cdp with one notice", () => {
       process.env["BROWSER_CONTROL_BACKENDS"] = "browse,extension";
       expect(backendOrder()).toEqual(["extension"]);
       process.env["BROWSER_CONTROL_BACKENDS"] = "browse";
-      expect(backendOrder()).toEqual(["extension", "cdp"]);
+      expect(backendOrder()).toEqual(["extension"]);
       delete process.env["BROWSER_CONTROL_BACKENDS"];
       const file = join(xdg, "daemon-backends");
       await writeFile(file, "browse,cdp\n");
@@ -603,7 +620,7 @@ describe("default order: extension first, then cdp with one notice", () => {
     }
   });
 
-  test("the paired default falls back to cdp on a disconnected extension and says so once", async () => {
+  test("the paired default refuses with EXTENSION_ONLY on a disconnected extension and never touches cdp", async () => {
     const xdg = await isolatePaired(true);
     try {
       const log: string[] = [];
@@ -614,21 +631,127 @@ describe("default order: extension first, then cdp with one notice", () => {
       });
       const ops = route(fakeCdp(log), [ext], backendOrder);
       const status = (await ops["get_browser_status"]!({})) as { backends: { order: string[]; orderSource: string; orderLabel: string } };
-      expect(status.backends.order).toEqual(["extension", "cdp"]);
+      expect(status.backends.order).toEqual(["extension"]);
       expect(status.backends.orderSource).toBe("default");
-      expect(status.backends.orderLabel).toBe("extension,cdp (default)");
+      expect(status.backends.orderLabel).toBe("extension (default)");
       log.length = 0;
-      const { value, notice } = await runWithFallbackNotice(async () => {
-        await ops["navigate"]!({ url: "https://x" });
-        await ops["evaluate"]!({ expression: "1" });
+      const { notice } = await runWithFallbackNotice(async () => {
+        await expect(ops["navigate"]!({ url: "https://x" })).rejects.toThrow(/^EXTENSION_ONLY: extension is not connected\./);
         return "done";
       });
-      expect(value).toBe("done");
-      expect(log).toEqual(["navigate:", "evaluate:"]);
-      expect(notice).toBe("# used remote debugging: the extension is not connected (Chrome may ask you to Allow)");
+      expect(log).toEqual([]);
+      expect(notice).toBeUndefined();
     } finally {
       await rm(xdg, { recursive: true, force: true });
     }
+  });
+
+  test("an explicit extension,cdp order falls back to cdp on a disconnected extension and says so once", async () => {
+    const log: string[] = [];
+    const ext = fakeExtension({
+      invoke: async () => {
+        throw new BackendUnavailable("extension", "extension is not connected");
+      },
+    });
+    const ops = route(fakeCdp(log), [ext], () => ["extension", "cdp"]);
+    const { value, notice } = await runWithFallbackNotice(async () => {
+      await ops["navigate"]!({ url: "https://x" });
+      await ops["evaluate"]!({ expression: "1" });
+      return "done";
+    });
+    expect(value).toBe("done");
+    expect(log).toEqual(["navigate:", "evaluate:"]);
+    expect(notice).toBe("# used remote debugging: the extension is not connected (Chrome may ask you to Allow)");
+  });
+
+  test("withRequestBackends overrides the daemon env and global file for that request only", async () => {
+    const xdg = await isolatePaired(true);
+    try {
+      await writeFile(join(xdg, "browser-control", "backends"), "extension,cdp\n");
+      expect(backendOrder()).toEqual(["extension", "cdp"]);
+      const scoped = withRequestBackends("extension", () => ({
+        order: backendOrder(),
+        source: backendOrderSource(),
+      }));
+      expect(scoped.order).toEqual(["extension"]);
+      expect(scoped.source).toEqual({ source: "env", value: "extension" });
+      // Outside the request scope, the global file still applies.
+      expect(backendOrder()).toEqual(["extension", "cdp"]);
+    } finally {
+      await rm(xdg, { recursive: true, force: true });
+    }
+  });
+
+  test("invalid or misplaced targetId strings fail with INPUT_INVALID and never touch cdp", async () => {
+    expect(isDevToolsTargetId(CDP_ID)).toBe(true);
+    expect(isDevToolsTargetId(CDP_ID_2)).toBe(true);
+    for (const bad of ["e14", "528885713", "chrome-fbf2b5", "Bill Payments", "f2:e5", "https://example.com", "browse:1"]) {
+      expect(isDevToolsTargetId(bad)).toBe(false);
+    }
+
+    for (const order of [["extension"], ["extension", "cdp"]]) {
+      const log: string[] = [];
+      const ops = route(fakeCdp(log), [fakeExtension()], () => order);
+      for (const bad of ["e14", "528885713", "chrome-fbf2b5", "Bill Payments", "f2:e5", "https://example.com", "browse:1"]) {
+        await expect(ops["evaluate"]!({ expression: "1", targetId: bad })).rejects.toThrow(/^INPUT_INVALID:/);
+        await expect(ops["select_target"]!({ targetId: bad })).rejects.toThrow(/^INPUT_INVALID:/);
+      }
+      expect(log).toEqual([]);
+    }
+  });
+
+  test("auto-connect guard stops double prompts in one request and enforces cooldown across retries", async () => {
+    let clock = 1_000;
+    const guard = createAutoConnectGuard({ cooldownMs: 60_000, now: () => clock });
+    let attempts = 0;
+    const failConnect = async () => {
+      attempts += 1;
+      return { ok: false as const, error: { code: "EXECUTION_FAILED" as const, message: "NOT_CONNECTED: timed out after 60000ms" } };
+    };
+
+    // Two NOT_CONNECTED calls inside one request trigger only one connect_browser attempt.
+    await guard.runRequest(async () => {
+      const first = await guard.connect(false, failConnect);
+      const second = await guard.connect(false, failConnect);
+      expect(first.ok).toBe(false);
+      expect(second.ok).toBe(false);
+    });
+    expect(attempts).toBe(1);
+
+    // A retry 5 s later is blocked by the cooldown without touching Chrome again.
+    clock += 5_000;
+    const cooled = await guard.runRequest(() => guard.connect(false, failConnect));
+    expect(cooled.ok).toBe(false);
+    if (!cooled.ok) expect(cooled.error.message).toContain("not retrying automatically");
+    expect(attempts).toBe(1);
+
+    // Explicit start (`clearFailure`) resets the cooldown immediately.
+    guard.clearFailure();
+    const ok = await guard.runRequest(() =>
+      guard.connect(false, async () => {
+        attempts += 1;
+        return { ok: true as const, data: { connected: true } };
+      }),
+    );
+    expect(ok.ok).toBe(true);
+    expect(attempts).toBe(2);
+
+    // EXTENSION_ONLY refusals do not trip the CDP failure cooldown.
+    const extOnlyRes = await guard.runRequest(() =>
+      guard.connect(false, async () => ({
+        ok: false as const,
+        error: { code: "EXECUTION_FAILED" as const, message: "EXTENSION_ONLY: strict mode" },
+      })),
+    );
+    expect(extOnlyRes.ok).toBe(false);
+    const afterExtOnly = await guard.runRequest(() =>
+      guard.connect(true, async () => {
+        attempts += 1;
+        return { ok: true as const, data: { connected: true } };
+      }),
+    );
+    expect(afterExtOnly.ok).toBe(true);
+    expect(attempts).toBe(3);
   });
 
   test("a restricted page and an unhandled op each name their cause on an explicit extension,cdp order", async () => {
