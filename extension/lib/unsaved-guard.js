@@ -19,6 +19,8 @@ export function probeUnsavedInPage() {
   for (const el of els) {
     const type = String(el.type || "").toLowerCase();
     if (type === "hidden" || type === "submit" || type === "button" || type === "reset" || type === "file" || type === "image") continue;
+    // Captcha widgets fill these token fields themselves, with no user input.
+    if (/^(g-recaptcha|h-captcha|cf-turnstile)-response$/.test(el.name)) continue;
     let dirty = false;
     if (type === "checkbox" || type === "radio") {
       dirty = el.checked !== el.defaultChecked;

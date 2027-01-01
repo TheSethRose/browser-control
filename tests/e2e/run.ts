@@ -778,6 +778,15 @@ async function main(): Promise<number> {
         record("unsaved-close-stayed", tab2 !== "" && tabsAfterRefused.includes(tab2), tabsAfterRefused);
         const leftClose = await bc(["close", "--leave", tab2]);
         record("unsaved-close-leave", /closed/.test(leftClose), leftClose);
+
+        // An invisible captcha widget fills its own token field; that is not the user's work.
+        const tab3 = tabOf(await bc(["nav", `${base}/unsaved`, "--new-tab"]));
+        await evalJs(
+          "(()=>{const t=document.createElement('textarea');t.name='g-recaptcha-response';t.style.display='none';document.body.append(t);t.value='token';return t.value})()",
+        );
+        const pastToken = await bc(["nav", `${base}/`, tab3]);
+        record("unsaved-captcha-token-nav", /E2E Fixture/.test(pastToken) && !/UNSAVED_WORK/.test(pastToken), pastToken);
+        if (tab3) await bc(["close", tab3]);
       },
       "tab-ownership-reload": async () => {
         // Item 138: agent-tab ownership (the --leave/close gate) must survive a daemon restart

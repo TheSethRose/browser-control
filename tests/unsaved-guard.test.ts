@@ -4,7 +4,7 @@ import { armLeaveDialogs, assertMayLeaveUnsaved, probeBeforeUnloadHandlerInPage,
 import type { InvokeResult } from "@agent-software/core";
 import { inspectPerf } from "../src/devtools";
 import { clearOwnedCdpTargets, recordOwnedCdpTarget } from "../src/session";
-import { parseUnsavedProbe, probeHref, unsavedRefusal, withHandlerPresent } from "../src/unsaved";
+import { UNSAVED_PROBE_EXPRESSION, parseUnsavedProbe, probeHref, unsavedRefusal, withHandlerPresent } from "../src/unsaved";
 
 const guardedProbe = { probed: true, guarded: true, reasons: ["unsaved-form-fields"], dirtyCount: 2, handlerPresent: false, editablePresent: false };
 const cleanProbe = { probed: true, guarded: false, reasons: [], dirtyCount: 0, handlerPresent: false, editablePresent: false };
@@ -191,6 +191,27 @@ describe("probeUnsavedInPage", () => {
     ]);
     const r = probeUnsavedInPage();
     expect(r).toEqual({ probed: true, dirtyCount: 1, editablePresent: false, href: "" });
+  });
+
+  test("both probes skip captcha tokens a widget filled in, and nothing else", () => {
+    const prevLocation = (globalThis as Record<string, unknown>)["location"];
+    (globalThis as Record<string, unknown>)["location"] = { href: "https://x.test/" };
+    const dirtyCounts = (els: unknown[]) => {
+      installDom(els);
+      return [probeUnsavedInPage().dirtyCount, parseUnsavedProbe((0, eval)(UNSAVED_PROBE_EXPRESSION)).dirtyCount];
+    };
+    const filled = (name: string) => ({ tagName: "TEXTAREA", type: "textarea", name, value: "0cAFcWeA", defaultValue: "" });
+    try {
+      for (const name of ["g-recaptcha-response", "h-captcha-response", "cf-turnstile-response"]) {
+        expect(dirtyCounts([filled(name)])).toEqual([0, 0]);
+      }
+      for (const name of ["", "response", "captcha-feedback", "my-g-recaptcha-response-notes"]) {
+        expect(dirtyCounts([filled(name)])).toEqual([1, 1]);
+      }
+      expect(dirtyCounts([filled("g-recaptcha-response"), filled("comment")])).toEqual([1, 1]);
+    } finally {
+      (globalThis as Record<string, unknown>)["location"] = prevLocation;
+    }
   });
 
   test("flags dirty checkbox, radio group, and select by defaults", () => {
